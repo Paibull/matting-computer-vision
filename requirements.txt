@@ -2,3 +2,12 @@ numpy
 opencv-python-headless
 matplotlib
 notebook
+pymatting
+scikit-image
+torch
+torchvision
+lpips
+pandas
+Pillow
+streamlit>=1.54,<2
+rembg[cpu]>=2.0.72,<3
