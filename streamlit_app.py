@@ -294,7 +294,9 @@ with inputs:
         st.session_state.pop("applied_selection", None)
         saved_mask = None
     mask_mode = st.radio("Sumber mask", ["Auto mask", "Seleksi objek", "Upload mask"], horizontal=True)
-    if mask_mode == "Upload mask":
+    if mask_mode == "Auto mask":
+        st.caption("Mask dibuat otomatis dari foto objek.")
+    elif mask_mode == "Upload mask":
         mask = st.file_uploader("Mask hitam-putih", type=["png"], max_upload_size=15,
                                 help="Mask harus seukuran foto objek; putih = objek.")
     elif mask_mode == "Seleksi objek":
