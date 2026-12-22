@@ -313,7 +313,8 @@ with parameters:
     st.caption("Ubah parameter untuk menyesuaikan tepi objek dan hasil blending.")
     sigma = st.slider("Feathering sigma", 0.0, 4.0, 1.0, 0.25,
                       help="Sigma lebih besar melembutkan tepi pada alpha blending. Nilai 0 menonaktifkan feathering.")
-    levels = st.slider("Laplacian pyramid levels", 1, 5, 5)
+    levels = st.slider("Laplacian pyramid levels", 1, 5, 5,
+                       help="Lebih banyak level memperluas transisi blending. Pada objek tipis, detail tepi bisa berkurang atau muncul halo effect.")
     radius = st.slider("Radius trimap (px)", 1, 8, 3,
                        help="Radius lebih besar memperlebar wilayah unknown di sekitar batas mask.")
     size = st.selectbox("Sisi terpanjang gambar kerja (px)", [256, 384, 512, 640], index=1)
