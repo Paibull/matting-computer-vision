@@ -1,0 +1,14 @@
+{
+  "source": "image/20261216_104631.jpg",
+  "trimap": "data/survey_trimaps/20261216_104631.png",
+  "working_size": [577, 1024],
+  "crop_size": [200, 200],
+  "coordinate_order": "x, y from the top left of the working image",
+  "encoding": "8-bit grayscale PNG; alpha = value / 255",
+  "provenance": "AI-assisted visual tracing of the RGB crops only. Silhouettes and relative opacity of transparent sheets and folds were estimated by drawing regions and strokes. No predicted alpha or trimap was used to construct the annotations.",
+  "limitation": "Opacity is approximate from a single RGB capture, not a physically measured alpha matte. Both crops are from the same photo.",
+  "crops": [
+    {"rgb": "plastic_upper_left_rgb.png", "alpha": "plastic_upper_left_alpha.png", "x": 72, "y": 160},
+    {"rgb": "plastic_lower_rgb.png", "alpha": "plastic_lower_alpha.png", "x": 200, "y": 640}
+  ]
+}
