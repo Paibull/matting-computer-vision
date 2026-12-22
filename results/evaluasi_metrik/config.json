@@ -1,0 +1,43 @@
+{
+  "image_path": "image/20261216_110319.jpg",
+  "background_path": "image/20261216_110338.jpg",
+  "mask_path": null,
+  "reference_path": null,
+  "alpha_reference_crops": [],
+  "respondents_path": null,
+  "rectangle": [
+    780,
+    1600,
+    800,
+    800
+  ],
+  "threshold": 185,
+  "polarity": "bright",
+  "working_max_side": 384,
+  "working_size": [
+    216,
+    384
+  ],
+  "trimap_radius": 3,
+  "feather_sigma": 1.0,
+  "pyramid_levels": 5,
+  "ablation_sigmas": [
+    0.0,
+    1.0,
+    2.0,
+    4.0
+  ],
+  "survey_seed": 42,
+  "survey_feather_sigma": 0.8,
+  "survey_pyramid_levels": 3,
+  "versions": {
+    "numpy": "2.5.5",
+    "opencv-python-headless": "5.1.0.95",
+    "pymatting": "1.1.16",
+    "scikit-image": "0.26.0",
+    "torch": "2.15.0+cpu",
+    "torchvision": "0.29.2+cpu",
+    "lpips": "0.1.4",
+    "pandas": "3.1.2"
+  }
+}

@@ -1,0 +1,25 @@
+case_id,choice,method
+set_01,A,Laplacian + Lab
+set_01,B,Alpha + Lab
+set_01,C,Laplacian pyramid
+set_01,D,Alpha blending
+set_02,A,Laplacian + Lab
+set_02,B,Alpha + Lab
+set_02,C,Alpha blending
+set_02,D,Laplacian pyramid
+set_03,A,Alpha blending
+set_03,B,Laplacian + Lab
+set_03,C,Alpha + Lab
+set_03,D,Laplacian pyramid
+set_04,A,Alpha + Lab
+set_04,B,Laplacian + Lab
+set_04,C,Alpha blending
+set_04,D,Laplacian pyramid
+set_05,A,Alpha + Lab
+set_05,B,Laplacian + Lab
+set_05,C,Alpha blending
+set_05,D,Laplacian pyramid
+set_06,A,Laplacian pyramid
+set_06,B,Alpha blending
+set_06,C,Alpha + Lab
+set_06,D,Laplacian + Lab
