@@ -173,6 +173,19 @@ def detect_region(preview, box, brush):
     }
 
 
+def threshold_source(upload, preview):
+    import cv2
+    import numpy as np
+
+    with Image.open(upload) as source:
+        # Nearest-neighbor sampling preserves the threshold decision for each preview pixel.
+        photo = ImageOps.exif_transpose(source).resize((preview["width"], preview["height"]), Image.Resampling.NEAREST)
+        gray = Image.fromarray(cv2.cvtColor(np.asarray(photo.convert("RGB")), cv2.COLOR_RGB2GRAY))
+    buffer = io.BytesIO()
+    gray.save(buffer, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buffer.getbuffer()).decode("ascii")
+
+
 def selection_alpha(selection, expected_size=None):
     prefix = "data:image/png;base64,"
     if not isinstance(selection, str) or not selection.startswith(prefix) or len(selection) > 1_900_000:
@@ -270,7 +283,7 @@ object_selector = st.components.v2.component(
                 <button type="button" data-tool="pan" aria-label="Hand tool" title="Hand tool">
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 13v-8a1.5 1.5 0 0 1 3 0v5-7a1.5 1.5 0 0 1 3 0v7-5a1.5 1.5 0 0 1 3 0v6-3a1.5 1.5 0 0 1 3 0v6a7 7 0 0 1-13 4l-3-4a1.5 1.5 0 0 1 2-2l2 2"/></svg>
                 </button>
-                <input type="range" min="4" max="88" value="36" aria-label="Brush size" title="Brush size" hidden>
+                <input data-brush-size type="range" min="4" max="88" value="36" aria-label="Brush size" title="Brush size" hidden>
                 <div class="tool-group" role="group" aria-label="Selection actions">
                     <button type="button" data-undo title="Undo (Ctrl/⌘+Z)" aria-label="Undo"
                         aria-keyshortcuts="Control+Z Meta+Z">↶</button>
@@ -283,6 +296,19 @@ object_selector = st.components.v2.component(
                     <button type="button" data-zoom="fit" aria-label="Fit to view" title="Fit to view">100%</button>
                     <button type="button" data-zoom="in" aria-label="Zoom in" title="Zoom in">+</button>
                 </div>
+            </div>
+            <div class="tools" data-threshold-controls hidden>
+                <div class="threshold-setting">
+                    <label for="gray-cutoff">Threshold</label>
+                    <output for="gray-cutoff">185</output>
+                    <input id="gray-cutoff" type="range" min="0" max="255" value="185">
+                </div>
+                <label>Keep pixels
+                    <select data-polarity>
+                        <option value="bright">Bright</option>
+                        <option value="dark">Dark</option>
+                    </select>
+                </label>
             </div>
             <p id="tool-hint"></p>
             <div class="viewport">
@@ -308,6 +334,15 @@ object_selector = st.components.v2.component(
         }
         [data-tool][aria-pressed=true] { border-color: currentColor; background: var(--st-secondary-background-color); }
         .tools input { accent-color: var(--st-primary-color); }
+        [data-threshold-controls][hidden] { display: none; }
+        .threshold-setting, [data-threshold-controls] > label {
+            display: flex; align-items: center; gap: .45rem; font-size: .9rem;
+        }
+        [data-threshold-controls] output { min-width: 3ch; font-variant-numeric: tabular-nums; }
+        [data-polarity] {
+            font: inherit; color: inherit; background: var(--st-background-color);
+            border: 1px solid var(--st-border-color); border-radius: .45rem; min-height: 2rem; padding-inline: .45rem;
+        }
         button {
             font: inherit; min-height: 2.75rem; padding: .35rem .65rem; border: 1px solid var(--st-border-color);
             color: var(--st-text-color); background: var(--st-background-color); border-radius: .45rem;
@@ -337,9 +372,10 @@ object_selector = st.components.v2.component(
 
 
 @st.dialog("Object selection", width="large")
-def open_mask_editor(file_id, preview, selection):
-    selector_key = f"object_selection_{file_id}"
+def open_mask_editor(upload, preview, saved, selection_key):
+    selector_key = f"{selection_key}_{upload.file_id}"
     result_key = "region_detection"
+    grayscale = threshold_source(upload, preview) if selection_key == "applied_threshold" else None
 
     def on_region():
         request = st.session_state[selector_key].region
@@ -352,13 +388,13 @@ def open_mask_editor(file_id, preview, selection):
         st.session_state[result_key] = {"id": request["id"], **result}
 
     editor = object_selector(
-        key=selector_key, on_region_change=on_region, on_applied_change=lambda: None,
-        data={**preview, "saved": selection, "minSide": MIN_SELECTION_SIDE,
-              "detection": st.session_state.get(result_key)},
+        key=selector_key, on_region_change=on_region if grayscale is None else None, on_applied_change=lambda: None,
+        data={**preview, "saved": saved, "minSide": MIN_SELECTION_SIDE,
+              "grayscale": grayscale, "detection": st.session_state.get(result_key)},
     )
     if editor.applied is not None:
         st.session_state.pop(result_key, None)
-        st.session_state.applied_selection = (file_id, editor.applied)
+        st.session_state[selection_key] = (upload.file_id, editor.applied)
         st.rerun()
 
 
@@ -395,7 +431,7 @@ st.html("""
 """)
 
 inputs, settings_panel = st.columns([3, 2], gap="medium")
-mask = selection = mask_issue = None
+mask = selection = mask_issue = threshold = None
 with inputs:
     st.subheader("Inputs")
     with st.container(key="photo_uploads"):
@@ -404,11 +440,12 @@ with inputs:
             image, object_preview = photo_uploader("Object photo")
         with background_column:
             background, _ = photo_uploader("Target background")
-    selected_file, saved_mask = st.session_state.get("applied_selection", (None, None))
-    if image is None or selected_file != image.file_id:
-        st.session_state.pop("applied_selection", None)
-        saved_mask = None
-    mask_mode = st.radio("Mask source", ["Auto mask", "Object selection", "Upload mask"], horizontal=True)
+    for key in ("applied_selection", "applied_threshold"):
+        saved = st.session_state.get(key)
+        if saved is not None and (image is None or saved[0] != image.file_id):
+            st.session_state.pop(key)
+    mask_mode = st.radio("Mask source", ["Auto mask", "Object selection", "Grayscale threshold", "Upload mask"],
+                         horizontal=True)
     if mask_mode == "Auto mask":
         st.caption("The mask is generated from the object photo.")
     elif mask_mode == "Upload mask":
@@ -418,16 +455,26 @@ with inputs:
             mask_issue = uploaded_mask_issue(mask, object_preview["original_size"])
             if mask_issue:
                 st.error(mask_issue)
-    elif mask_mode == "Object selection":
+    else:
+        is_threshold = mask_mode == "Grayscale threshold"
+        selection_key = "applied_threshold" if is_threshold else "applied_selection"
+        if is_threshold:
+            st.caption("Preview and adjust a brightness-based mask in the editor. No AI is used.")
         if image is None:
             st.caption("Upload an object photo to open the editor.")
         else:
-            selection = saved_mask
+            _, saved = st.session_state.get(selection_key, (None, None))
+            if saved is not None:
+                selection = saved["mask"]
+                if is_threshold:
+                    threshold = (saved["cutoff"], saved["polarity"])
             editor_label = "Edit selection" if selection is not None else "Open mask editor"
             if st.button(editor_label, icon=":material/crop_free:", key="open_mask_editor"):
                 st.session_state.pop("region_detection", None)
-                open_mask_editor(image.file_id, object_preview, selection)
-            if selection is not None:
+                open_mask_editor(image, object_preview, saved, selection_key)
+            if threshold is not None:
+                st.caption(f"Threshold mask ready · {threshold[0]} · {threshold[1].title()}")
+            elif selection is not None:
                 st.caption("Selection mask is ready.")
 with settings_panel, st.container(border=True):
     st.subheader("Settings")
@@ -449,7 +496,7 @@ with settings_panel, st.container(border=True):
         missing = "Upload a target background to continue."
     elif mask_mode == "Upload mask" and (mask is None or mask_issue):
         missing = "Upload a valid black-and-white mask to continue."
-    elif mask_mode == "Object selection" and selection is None:
+    elif mask_mode in ("Object selection", "Grayscale threshold") and selection is None:
         missing = "Open the mask editor and apply a selection to continue."
 
     params = (sigma, levels, radius, size)

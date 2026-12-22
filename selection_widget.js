@@ -19,7 +19,11 @@ export default function ({ parentElement, data, setTriggerValue }) {
   const viewport = root.querySelector('.viewport');
   const stage = root.querySelector('.stage');
   const canvas = stage.querySelector('canvas');
-  const size = root.querySelector('input');
+  const size = root.querySelector('[data-brush-size]');
+  const thresholdControls = root.querySelector('[data-threshold-controls]');
+  const cutoff = root.querySelector('#gray-cutoff');
+  const cutoffValue = thresholdControls.querySelector('output');
+  const polarity = root.querySelector('[data-polarity]');
   const tools = root.querySelectorAll('button[data-tool]');
   const undo = root.querySelector('[data-undo]');
   const redo = root.querySelector('[data-redo]');
@@ -30,7 +34,8 @@ export default function ({ parentElement, data, setTriggerValue }) {
   const zoomFit = root.querySelector('[data-zoom=fit]');
   const zoomIn = root.querySelector('[data-zoom=in]');
   const view = canvas.getContext('2d');
-  const { width, height, minSide, detection } = data;
+  const { width, height, minSide, detection, grayscale, saved } = data;
+  const thresholdMode = Boolean(grayscale);
   const opening = !root.editor;
   if (opening) {
     canvas.width = width;
@@ -39,10 +44,15 @@ export default function ({ parentElement, data, setTriggerValue }) {
     photo.width = width;
     photo.height = height;
     photo.src = data.image;
+    const history = thresholdMode ? (saved?.edits ?? []) : [];
     root.editor = {
-      mask: newCanvas(width, height), history: [], index: 0,
+      mask: newCanvas(width, height), history, index: history.length,
       tool: 'detect', cursor: [width / 2, height / 2], zoom: 0,
     };
+    if (thresholdMode && saved) {
+      cutoff.value = saved.cutoff;
+      polarity.value = saved.polarity;
+    }
   }
   const editor = root.editor;
   const ink = editor.mask.getContext('2d', { willReadFrequently: true });
@@ -70,6 +80,16 @@ export default function ({ parentElement, data, setTriggerValue }) {
       view.drawImage(editor.guide, 0, 0);
       view.globalAlpha = 1;
     }
+    if (thresholdMode && editor.index) {
+      view.beginPath();
+      for (let i = 0; i < editor.index; i++) {
+        const box = editor.history[i].box;
+        if (box) view.rect(box[0], box[1], box[2] - box[0], box[3] - box[1]);
+      }
+      view.setLineDash([5, 4]);
+      outline();
+      view.setLineDash([]);
+    }
     if (editor.anchor) {
       const [x, y] = editor.anchor;
       view.beginPath();
@@ -89,8 +109,14 @@ export default function ({ parentElement, data, setTriggerValue }) {
     canvas.setAttribute('aria-busy', String(locked));
     canvas.dataset.tool = editor.tool;
     status.textContent = editor.message || '';
-    hint.textContent = TOOL_HINTS[editor.tool];
+    thresholdControls.hidden = !thresholdMode;
+    cutoff.disabled = polarity.disabled = locked || (thresholdMode && !editor.gray);
+    cutoffValue.value = cutoff.value;
+    hint.textContent = thresholdMode && editor.tool === 'detect'
+      ? 'Draw a box, then adjust Threshold. Green shows the pixels kept by the mask.'
+      : TOOL_HINTS[editor.tool];
     for (const button of tools) {
+      button.hidden = Boolean(thresholdMode && button.dataset.tool === 'brush');
       button.disabled = locked;
       button.setAttribute('aria-pressed', String(button.dataset.tool === editor.tool));
     }
@@ -98,7 +124,7 @@ export default function ({ parentElement, data, setTriggerValue }) {
     size.disabled = locked;
     undo.disabled = !editor.index || locked;
     redo.disabled = editor.index === editor.history.length || locked;
-    apply.disabled = !editor.index || locked;
+    apply.disabled = !editor.index || locked || (thresholdMode && !editor.canApply);
     zoomOut.disabled = !editor.zoom;
     zoomFit.disabled = !editor.zoom;
     zoomIn.disabled = editor.zoom === ZOOM_STEPS.length - 1;
@@ -159,15 +185,75 @@ export default function ({ parentElement, data, setTriggerValue }) {
 
   function replay() {
     ink.clearRect(0, 0, width, height);
+    if (thresholdMode && editor.index) {
+      if (editor.lastCutoff !== cutoff.value || editor.lastPolarity !== polarity.value) {
+        const limit = Number(cutoff.value);
+        const bright = polarity.value === 'bright';
+        const pixels = editor.thresholdPixels.data;
+        for (let i = 0; i < pixels.length; i += 4) {
+          pixels[i + 3] = (editor.gray[i] > limit) === bright ? 255 : 0;
+        }
+        editor.thresholdLayer.putImageData(editor.thresholdPixels, 0, 0);
+        editor.lastCutoff = cutoff.value;
+        editor.lastPolarity = polarity.value;
+      }
+    }
     for (let i = 0; i < editor.index; i++) {
       const action = editor.history[i];
       if (action.bitmap) ink.drawImage(action.bitmap, action.left, action.top);
-      else {
+      else if (action.box) {
+        const [x, y, right, bottom] = action.box;
+        const w = right - x;
+        const h = bottom - y;
+        ink.drawImage(editor.thresholdLayer.canvas, x, y, w, h, x, y, w, h);
+      } else {
         const points = action.points;
         for (let j = 0; j < points.length; j++) erase(action.size, points[Math.max(0, j - 1)], points[j]);
       }
     }
+    if (thresholdMode) checkThresholdMask();
     render();
+  }
+
+  function maskContents() {
+    const rgba = ink.getImageData(0, 0, width, height).data;
+    let selected = false;
+    let background = false;
+    for (let i = 3; i < rgba.length && !(selected && background); i += 4) {
+      if (rgba[i] >= 128) selected = true;
+      else background = true;
+    }
+    return { selected, background };
+  }
+
+  function checkThresholdMask() {
+    const { selected, background } = maskContents();
+    editor.canApply = selected && background;
+    editor.message = !editor.index || editor.canApply ? '' : !selected
+      ? 'No pixels match. Adjust Threshold or Keep pixels.'
+      : 'The mask covers the whole photo. Adjust Threshold or select a smaller area.';
+  }
+
+  async function loadGrayscale() {
+    editor.loading = true;
+    try {
+      const photo = new Image();
+      photo.src = grayscale;
+      await photo.decode();
+      const layer = newCanvas(width, height).getContext('2d', { willReadFrequently: true });
+      layer.drawImage(photo, 0, 0);
+      editor.gray = layer.getImageData(0, 0, width, height).data;
+      const pixels = layer.createImageData(width, height);
+      pixels.data.fill(255);
+      editor.thresholdLayer = layer;
+      editor.thresholdPixels = pixels;
+      replay();
+    } catch {
+      editor.message = 'Could not load the grayscale preview. Reopen the editor to try again.';
+    } finally {
+      editor.loading = false;
+      render();
+    }
   }
 
   async function loadLayer(src, left, top, announce) {
@@ -200,6 +286,13 @@ export default function ({ parentElement, data, setTriggerValue }) {
       editor.anchor = null;
       editor.message = 'Draw a larger box.';
       render();
+      return;
+    }
+    if (thresholdMode) {
+      editor.anchor = null;
+      if (!editor.gray) return;
+      remember({ box });
+      replay();
       return;
     }
     const request = { id: Date.now(), box };
@@ -256,6 +349,9 @@ export default function ({ parentElement, data, setTriggerValue }) {
     render();
   };
   size.oninput = paintView;
+  if (thresholdMode) {
+    cutoff.oninput = polarity.onchange = replay;
+  }
   zoomIn.onclick = () => zoomTo(editor.zoom + 1);
   zoomOut.onclick = () => zoomTo(editor.zoom - 1);
   zoomFit.onclick = () => zoomTo(0);
@@ -265,7 +361,7 @@ export default function ({ parentElement, data, setTriggerValue }) {
     if (event.deltaY) zoomTo(editor.zoom + (event.deltaY < 0 ? 1 : -1), event.clientX, event.clientY);
   };
   canvas.onpointerdown = event => {
-    if (!event.isPrimary || event.button !== 0 || busy()) return;
+    if (!event.isPrimary || event.button !== 0 || busy() || (thresholdMode && !editor.gray)) return;
     canvas.focus({ preventScroll: true });
     canvas.setPointerCapture(event.pointerId);
     editor.pointer = event.pointerId;
@@ -312,6 +408,7 @@ export default function ({ parentElement, data, setTriggerValue }) {
       brushTo(pointAt(event));
       submitArea(...bounds, diameter);
     }
+    if (thresholdMode && editor.erasing) checkThresholdMask();
     editor.pointer = editor.erasing = editor.pan = undefined;
     canvas.removeAttribute('data-panning');
     render();
@@ -331,7 +428,7 @@ export default function ({ parentElement, data, setTriggerValue }) {
     paintView();
   };
   canvas.onkeydown = event => {
-    if (busy() || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (busy() || (thresholdMode && !editor.gray) || event.ctrlKey || event.metaKey || event.altKey) return;
     if (Object.hasOwn(ARROWS, event.key)) {
       event.preventDefault();
       const [dx, dy] = ARROWS[event.key];
@@ -352,6 +449,7 @@ export default function ({ parentElement, data, setTriggerValue }) {
       } else if (editor.tool === 'eraser') {
         startErase(editor.cursor);
         editor.erasing = undefined;
+        if (thresholdMode) checkThresholdMask();
       } else if (editor.anchor) submitArea(...editor.anchor, ...editor.cursor);
       else editor.anchor = editor.cursor;
       render();
@@ -375,13 +473,7 @@ export default function ({ parentElement, data, setTriggerValue }) {
     (key === 'y' || event.shiftKey ? redo : undo).click();
   };
   apply.onclick = () => {
-    const rgba = ink.getImageData(0, 0, width, height).data;
-    let selected = false;
-    let background = false;
-    for (let i = 3; i < rgba.length && !(selected && background); i += 4) {
-      if (rgba[i] >= 128) selected = true;
-      else background = true;
-    }
+    const { selected, background } = maskContents();
     if (!selected || !background) {
       editor.message = 'The mask needs both object and background pixels.';
       render();
@@ -389,12 +481,21 @@ export default function ({ parentElement, data, setTriggerValue }) {
     }
     editor.saving = true;
     render();
-    setTriggerValue('applied', editor.mask.toDataURL('image/png'));
+    const result = { mask: editor.mask.toDataURL('image/png') };
+    if (thresholdMode) {
+      result.cutoff = Number(cutoff.value);
+      result.polarity = polarity.value;
+      result.edits = editor.history.slice(0, editor.index);
+    }
+    setTriggerValue('applied', result);
   };
   fitStage();
   const resize = new ResizeObserver(fitStage);
   resize.observe(viewport);
-  if (opening && data.saved) loadLayer(data.saved, 0, 0, false);
+  if (opening) {
+    if (thresholdMode) loadGrayscale();
+    else if (saved) loadLayer(saved.mask, 0, 0, false);
+  }
   if (detection && detection.id === editor.pending) {
     editor.pending = undefined;
     editor.anchor = editor.brushing = null;
