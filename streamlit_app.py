@@ -89,9 +89,12 @@ def photo_preview(upload, label):
     try:
         with Image.open(upload) as image:
             if image.format not in EXTENSIONS or image.width * image.height > MAX_PIXELS:
-                raise ValueError("Gunakan foto JPG atau PNG maksimal 32 megapiksel.")
-            preview = ImageOps.exif_transpose(image).convert("RGB")
+                raise ValueError("Use a JPG or PNG image up to 32 megapixels.")
+            preview = ImageOps.exif_transpose(image)
+            original_size = preview.size
             preview.thumbnail(PREVIEW_SIZE, Image.Resampling.LANCZOS)
+            if preview.mode != "RGB":
+                preview = preview.convert("RGB")
             buffer = io.BytesIO()
             preview.save(buffer, format="JPEG", quality=90)
     except (Image.DecompressionBombError, UnidentifiedImageError, OSError, SyntaxError) as error:
@@ -100,6 +103,7 @@ def photo_preview(upload, label):
         "image": "data:image/jpeg;base64," + base64.b64encode(buffer.getbuffer()).decode("ascii"),
         "width": preview.width,
         "height": preview.height,
+        "original_size": original_size,
     }
     st.session_state[cache_key] = (upload.file_id, data)
     return data
@@ -119,8 +123,9 @@ def photo_uploader(label):
                     content: "";
                     flex: none;
                     width: 100%;
-                    height: 11rem;
-                    background: url("{preview['image']}") center / contain no-repeat;
+                    aspect-ratio: 4 / 3;
+                    border-radius: 8px;
+                    background: url("{preview['image']}") center / cover no-repeat;
                 }}
             </style>
         """)
