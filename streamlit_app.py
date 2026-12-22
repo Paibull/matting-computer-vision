@@ -211,7 +211,7 @@ def save_selection(image_path, mask_path, selection):
     binary.resize(size, Image.Resampling.NEAREST).save(mask_path)
 
 
-def run_demo(image_upload, background_upload, mask_upload, selection, sigma, levels, radius, size):
+def run_demo(image_upload, background_upload, mask_upload, selection, sigma, levels, radius, size, *, threshold_mask):
     with TemporaryDirectory(prefix="matting-demo-") as temporary:
         directory = Path(temporary)
         image = save_upload(image_upload, "Object photo", directory, "image", ("JPEG", "PNG"))
@@ -219,7 +219,7 @@ def run_demo(image_upload, background_upload, mask_upload, selection, sigma, lev
         if mask_upload is not None:
             mask = save_upload(mask_upload, "Mask", directory, "mask", ("PNG",))
         elif selection is not None:
-            mask = directory / "selection_mask.png"
+            mask = directory / ("threshold_mask.png" if threshold_mask else "selection_mask.png")
             save_selection(image, mask, selection)
         else:
             mask = directory / "auto_mask.png"
@@ -532,9 +532,15 @@ if "latest_run" not in st.session_state:
 else:
     used_signature, artifacts, object_name, background_name = st.session_state.latest_run
     used_sigma, used_levels, used_radius, used_size = used_signature[-1]
-    generated_masks = {"auto_mask.png": "Auto mask (U²-Netp)", "selection_mask.png": "Object selection"}
+    generated_masks = {
+        "auto_mask.png": "Auto mask (U²-Netp)", "selection_mask.png": "Object selection",
+        "threshold_mask.png": "Grayscale threshold",
+    }
     generated_file = next((name for name in generated_masks if name in artifacts), None)
     mask_source = generated_masks.get(generated_file, "Uploaded mask")
+    if used_signature[-2] is not None:
+        cutoff, polarity = used_signature[-2]
+        mask_source = f"{mask_source} {cutoff} ({polarity})"
     if signature != used_signature:
         st.warning("Inputs or settings changed. The results and downloads below are from the previous run.")
     st.caption(f"Last run · {mask_source} · Sigma {used_sigma:g} · {used_levels} pyramid levels · "
@@ -558,7 +564,11 @@ else:
             file_name="foreground.png", mime="image/png", on_click="ignore", icon=":material/download:",
         )
         if generated_file:
-            label = "Download auto mask (.png)" if generated_file == "auto_mask.png" else "Download selection mask (.png)"
+            label = {
+                "auto_mask.png": "Download auto mask (.png)",
+                "selection_mask.png": "Download selection mask (.png)",
+                "threshold_mask.png": "Download threshold mask (.png)",
+            }[generated_file]
             mask_download.download_button(label, data=artifacts[generated_file],
                                           file_name=generated_file, mime="image/png", on_click="ignore")
     with detail:
