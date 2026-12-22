@@ -9,12 +9,13 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 import streamlit as st
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageChops, ImageOps, UnidentifiedImageError
 
 ROOT = Path(__file__).resolve().parent
 MAX_BYTES = 15 * 1024 * 1024
 MAX_PIXELS = 32_000_000
 PREVIEW_SIZE = (1024, 720)
+MIN_SELECTION_SIDE = 16
 EXTENSIONS = {"JPEG": ".jpg", "PNG": ".png"}
 COMPOSITES = (
     ("alpha_blending.png", "Alpha blending + feathering"),
@@ -54,21 +55,24 @@ def auto_mask_model():
     return new_session("u2netp", providers=["CPUExecutionProvider"])
 
 
-def create_auto_mask(image_path, mask_path):
+def predict_binary_mask(image):
     try:
         from rembg import remove
 
         model = auto_mask_model()
     except (ImportError, OSError, RuntimeError) as error:
         raise ValueError(
-            "Model Auto mask tidak bisa dimuat. Periksa instalasi dan koneksi untuk unduhan "
-            "pertama, atau unggah mask sendiri."
+            "Could not load the masking model. Check the installation and internet connection "
+            "for the first download, or upload a mask."
         ) from error
+    return remove(image, session=model, only_mask=True).point([0] * 128 + [255] * 128)
+
+
+def create_auto_mask(image_path, mask_path):
     with Image.open(image_path) as image:
-        prediction = remove(image, session=model, only_mask=True)
-    binary = prediction.point([0] * 128 + [255] * 128)
+        binary = predict_binary_mask(image)
     if binary.getextrema() != (0, 255):
-        raise ValueError("Auto mask tidak menemukan batas objek. Unggah mask sendiri.")
+        raise ValueError("Auto mask could not find an object boundary. Try Object selection or upload a mask.")
     binary.save(mask_path)
 
 
@@ -123,20 +127,64 @@ def photo_uploader(label):
     return upload, preview
 
 
-def save_selection(image_path, mask_path, selection):
+def uploaded_mask_issue(upload, expected_size):
+    try:
+        with Image.open(upload, formats=["PNG"]) as mask:
+            if mask.size != expected_size:
+                width, height = expected_size
+                return f"Upload a mask that matches the object photo ({width} × {height} px)."
+    except (Image.DecompressionBombError, OSError):
+        return "This mask is unreadable. Upload a black-and-white PNG."
+    return None
+
+
+def detect_region(preview, box, brush):
+    if not isinstance(box, list) or len(box) != 4 or any(type(value) is not int for value in box):
+        raise ValueError("Invalid selection area.")
+    left, top, right, bottom = box
+    if not (0 <= left < right <= preview["width"] and 0 <= top < bottom <= preview["height"]):
+        raise ValueError("The selection box must stay inside the photo.")
+    if min(right - left, bottom - top) < MIN_SELECTION_SIDE:
+        raise ValueError("Select a larger area.")
+    clip = None if brush is None else selection_alpha(brush, (right - left, bottom - top))
+    content = base64.b64decode(preview["image"].split(",", 1)[1])
+    with Image.open(io.BytesIO(content)) as image:
+        binary = predict_binary_mask(image.crop(box))
+    if binary.getextrema() != (0, 255):
+        raise ValueError("No object boundary found. Select an area with some background.")
+    if clip is not None:
+        binary = ImageChops.multiply(binary, clip)
+        if not binary.getbbox():
+            raise ValueError("No object found under the brush. Try a larger stroke.")
+    buffer = io.BytesIO()
+    Image.merge("RGBA", (binary, binary, binary, binary)).save(buffer, format="PNG")
+    return {
+        "left": left,
+        "top": top,
+        "mask": "data:image/png;base64," + base64.b64encode(buffer.getbuffer()).decode("ascii"),
+    }
+
+
+def selection_alpha(selection, expected_size=None):
     prefix = "data:image/png;base64,"
     if not isinstance(selection, str) or not selection.startswith(prefix) or len(selection) > 1_900_000:
-        raise ValueError("Seleksi tidak valid. Tandai objek dan klik Pakai seleksi.")
+        raise ValueError("Invalid selection. Select the object and click Use selection.")
     try:
         content = base64.b64decode(selection[len(prefix):], validate=True)
         with Image.open(io.BytesIO(content), formats=["PNG"]) as drawn:
             if drawn.mode != "RGBA" or not (0 < drawn.width <= PREVIEW_SIZE[0] and 0 < drawn.height <= PREVIEW_SIZE[1]):
-                raise ValueError("Ukuran atau format seleksi tidak valid.")
-            binary = drawn.getchannel("A").point([0] * 128 + [255] * 128)
-    except (binascii.Error, Image.DecompressionBombError, UnidentifiedImageError, OSError, SyntaxError) as error:
-        raise ValueError("Seleksi tidak bisa dibaca. Tandai objek lagi.") from error
+                raise ValueError("Invalid selection size or format.")
+            if expected_size is not None and drawn.size != expected_size:
+                raise ValueError("Invalid brush mask size.")
+            return drawn.getchannel("A").point([0] * 128 + [255] * 128)
+    except (binascii.Error, Image.DecompressionBombError, OSError, SyntaxError) as error:
+        raise ValueError("Could not read the mask. Select the object again.") from error
+
+
+def save_selection(image_path, mask_path, selection):
+    binary = selection_alpha(selection)
     if binary.getextrema() != (0, 255):
-        raise ValueError("Seleksi harus mencakup objek dan menyisakan area latar.")
+        raise ValueError("The selection needs both object and background pixels.")
     with Image.open(image_path) as image:
         size = image.size[::-1] if image.getexif().get(274) in (5, 6, 7, 8) else image.size
     binary.resize(size, Image.Resampling.NEAREST).save(mask_path)
@@ -195,59 +243,108 @@ st.set_page_config(page_title="Demo Matting & Compositing", layout="wide")
 object_selector = st.components.v2.component(
     "matting_object_selection",
     html="""
-        <section class="selection" aria-label="Editor seleksi objek">
-            <div class="tools" aria-label="Alat seleksi" role="group">
-                <button type="button" data-tool="brush">Brush · Tambah</button>
-                <button type="button" data-tool="pen">Pen</button>
-                <button type="button" data-tool="eraser">Eraser · Hapus</button>
-                <label>Ukuran brush <input type="range" min="4" max="88" value="22"></label>
+        <section class="selection" aria-label="Object selection editor">
+            <div class="tools" aria-label="Selection tools" role="group">
+                <button type="button" data-tool="detect" aria-label="Detect in area" title="Detect in area">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2" stroke-dasharray="3 3"/></svg>
+                </button>
+                <button type="button" data-tool="brush" aria-label="Smart Brush" title="Smart Brush">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 13 8-9a2 2 0 0 1 3 3l-9 8M10 13c-2-1-4 0-4 2 0 3-3 4-3 4s6 3 9-1c1-1 1-3 0-3z"/></svg>
+                </button>
+                <button type="button" data-tool="eraser" aria-label="Eraser" title="Eraser">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 18-4-4a1 1 0 0 1 0-2l8-8a1 1 0 0 1 2 0l6 6a1 1 0 0 1 0 2l-6 6H7zm0-8 8 8m-2 0h8"/></svg>
+                </button>
+                <button type="button" data-tool="pan" aria-label="Hand tool" title="Hand tool">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 13v-8a1.5 1.5 0 0 1 3 0v5-7a1.5 1.5 0 0 1 3 0v7-5a1.5 1.5 0 0 1 3 0v6-3a1.5 1.5 0 0 1 3 0v6a7 7 0 0 1-13 4l-3-4a1.5 1.5 0 0 1 2-2l2 2"/></svg>
+                </button>
+                <input type="range" min="4" max="88" value="36" aria-label="Brush size" title="Brush size" hidden>
+                <div class="tool-group" role="group" aria-label="Selection actions">
+                    <button type="button" data-undo title="Undo (Ctrl/⌘+Z)" aria-label="Undo"
+                        aria-keyshortcuts="Control+Z Meta+Z">↶</button>
+                    <button type="button" data-redo title="Redo (Ctrl/⌘+Shift+Z or Ctrl+Y)" aria-label="Redo"
+                        aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z Control+Y">↷</button>
+                    <button type="button" data-apply><span aria-hidden="true">✓</span> Use selection</button>
+                </div>
+                <div class="tool-group" role="group" aria-label="Zoom">
+                    <button type="button" data-zoom="out" aria-label="Zoom out" title="Zoom out">−</button>
+                    <button type="button" data-zoom="fit" aria-label="Fit to view" title="Fit to view">100%</button>
+                    <button type="button" data-zoom="in" aria-label="Zoom in" title="Zoom in">+</button>
+                </div>
             </div>
-            <div class="stage">
-                <img alt="Foto objek untuk diseleksi">
-                <canvas tabindex="0" aria-label="Area seleksi objek"
-                    aria-description="Gunakan pointer, atau tombol panah dan Enter untuk menandai titik."></canvas>
-            </div>
-            <div class="tools">
-                <button type="button" data-close>Tutup polygon</button>
-                <button type="button" data-undo title="Ctrl/⌘+Z" aria-keyshortcuts="Control+Z Meta+Z">Urungkan</button>
-                <button type="button" data-redo title="Ctrl/⌘+Shift+Z atau Ctrl+Y"
-                    aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z Control+Y">Ulangi</button>
-                <button type="button" data-reset>Kosongkan</button>
-                <button type="button" data-apply>Pakai seleksi</button>
+            <p id="tool-hint"></p>
+            <div class="viewport">
+                <div class="stage">
+                    <img alt="Object photo">
+                    <canvas tabindex="0" aria-label="Object selection canvas" aria-describedby="tool-hint"
+                        aria-description="Arrow keys and Enter mark points or move the view in Hand mode."></canvas>
+                </div>
             </div>
             <div role="status"></div>
         </section>
     """,
     css="""
-        .selection { display: grid; gap: .6rem; }
-        .tools { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
-        .tools label { display: flex; gap: .5rem; align-items: center; font-size: .9rem; }
+        .selection { display: grid; gap: .65rem; min-width: 0; }
+        .tools, .tool-group { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+        .tools { column-gap: .6rem; }
+        .tools :is([data-tool], [data-undo], [data-redo], [data-zoom]) { min-width: 2.75rem; }
+        [data-zoom=fit] { min-width: 4.5rem; font-variant-numeric: tabular-nums; }
+        #tool-hint { margin: 0; font-size: .9rem; }
+        [data-tool] svg {
+            display: block; width: 1.2rem; height: 1.2rem; fill: none; stroke: currentColor;
+            stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+        }
+        [data-tool][aria-pressed=true] { border-color: currentColor; background: var(--st-secondary-background-color); }
+        .tools input { accent-color: var(--st-primary-color); }
         button {
-            font: inherit; padding: .35rem .65rem; border: 1px solid var(--st-border-color);
+            font: inherit; min-height: 2.75rem; padding: .35rem .65rem; border: 1px solid var(--st-border-color);
             color: var(--st-text-color); background: var(--st-background-color); border-radius: .45rem;
         }
         button:not(:disabled) { cursor: pointer; }
+        button:not(:disabled):hover { border-color: currentColor; }
         button:disabled { opacity: .45; }
-        button[aria-pressed=true] { font-weight: 600; border-color: currentColor; background: var(--st-secondary-background-color); }
+        .stage canvas[data-tool=brush], .stage canvas[data-tool=eraser] { cursor: none; }
+        .stage canvas[data-tool=pan] { cursor: grab; }
+        .stage canvas[data-panning] { cursor: grabbing; }
+        .stage canvas[aria-busy=true] { cursor: progress; }
         button:focus-visible, canvas:focus-visible { outline: 2px solid var(--st-primary-color); outline-offset: 2px; }
-        [data-apply] { font-weight: 600; }
-        .stage { position: relative; width: fit-content; max-width: 100%; margin-inline: auto; }
-        .stage img { display: block; max-width: 100%; max-height: 65dvh; width: auto; height: auto; }
-        .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; opacity: .55; cursor: crosshair; touch-action: none; }
+        [data-apply] { font-weight: 600; border-color: var(--st-primary-color); }
+        .viewport {
+            display: flex; flex-direction: column; height: min(58dvh, 44rem); overflow: auto;
+            border: 1px solid var(--st-border-color); border-radius: .6rem;
+            background: var(--st-secondary-background-color); overscroll-behavior: contain;
+        }
+        .stage { position: relative; flex: none; margin: auto; }
+        .stage img { display: block; width: 100%; height: 100%; }
+        .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; opacity: .65; cursor: crosshair; touch-action: none; }
         [role=status] { font-size: .9rem; }
+        [role=status]:empty { margin-block-start: -.65rem; }
     """,
     js=(ROOT / "selection_widget.js").read_text(encoding="utf-8"),
 )
 
 
-@st.dialog("Seleksi objek", width="large")
+@st.dialog("Object selection", width="large")
 def open_mask_editor(file_id, preview, selection):
-    st.caption("Hijau menandai area yang dipertahankan. Tambah dengan Brush atau Pen, lalu rapikan dengan Eraser.")
+    selector_key = f"object_selection_{file_id}"
+    result_key = "region_detection"
+
+    def on_region():
+        request = st.session_state[selector_key].region
+        if not isinstance(request, dict) or type(request.get("id")) is not int:
+            return
+        try:
+            result = detect_region(preview, request.get("box"), request.get("brush"))
+        except ValueError as error:
+            result = {"error": str(error)}
+        st.session_state[result_key] = {"id": request["id"], **result}
+
     editor = object_selector(
-        key=f"object_selection_{file_id}", data={**preview, "saved": selection},
-        on_applied_change=lambda: None,
+        key=selector_key, on_region_change=on_region, on_applied_change=lambda: None,
+        data={**preview, "saved": selection, "minSide": MIN_SELECTION_SIDE,
+              "detection": st.session_state.get(result_key)},
     )
     if editor.applied is not None:
+        st.session_state.pop(result_key, None)
         st.session_state.applied_selection = (file_id, editor.applied)
         st.rerun()
 
@@ -304,7 +401,9 @@ with inputs:
             st.caption("Unggah foto objek untuk membuka editor.")
         else:
             selection = saved_mask
-            if st.button("Buka editor mask"):
+            editor_label = "Edit selection" if selection is not None else "Open mask editor"
+            if st.button(editor_label, icon=":material/crop_free:", key="open_mask_editor"):
+                st.session_state.pop("region_detection", None)
                 open_mask_editor(image.file_id, object_preview, selection)
             if selection is not None:
                 st.caption("Mask manual siap dipakai.")
