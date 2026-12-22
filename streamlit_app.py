@@ -23,7 +23,10 @@ COMPOSITES = (
     ("alpha_lab.png", "Alpha blending + Lab harmonization"),
     ("laplacian_lab.png", "Laplacian pyramid blending + Lab harmonization"),
 )
-STAGES = (("mask.png", "Mask"), ("trimap.png", "Trimap"), ("alpha.png", "Alpha matte"))
+STAGES = (
+    ("mask.png", "Mask"), ("trimap.png", "Trimap"),
+    ("alpha.png", "Alpha matte"), ("foreground.png", "Transparent foreground"),
+)
 ARTIFACTS = (
     *(name for name, _ in COMPOSITES + STAGES),
     "edge_zoom.png", "comparison.png", "ablation.png", "lab_scores.csv", "ablation_scores.csv",
@@ -32,17 +35,17 @@ ARTIFACTS = (
 
 def save_upload(upload, label, directory, stem, formats):
     if upload.size > MAX_BYTES:
-        raise ValueError(f"{label} melebihi batas 15 MB.")
+        raise ValueError(f"{label} exceeds the 15 MB limit.")
     try:
         with Image.open(upload) as image:
             image_format = image.format
             if image_format not in formats:
-                raise ValueError(f"{label} harus berformat {' atau '.join(formats)}.")
+                raise ValueError(f"{label} must be {' or '.join(formats)}.")
             if image.width * image.height > MAX_PIXELS:
-                raise ValueError(f"{label} terlalu besar. Gunakan gambar maksimal 32 megapiksel.")
+                raise ValueError(f"{label} is too large. Use an image up to 32 megapixels.")
             image.verify()
     except (Image.DecompressionBombError, UnidentifiedImageError, OSError, SyntaxError) as error:
-        raise ValueError(f"{label} rusak atau tidak bisa dibaca.") from error
+        raise ValueError(f"{label} is corrupt or unreadable.") from error
     path = directory / f"{stem}{EXTENSIONS[image_format]}"
     path.write_bytes(upload.getbuffer())
     return path
@@ -85,7 +88,7 @@ def photo_preview(upload, label):
     if cached and cached[0] == upload.file_id:
         return cached[1]
     if upload.size > MAX_BYTES:
-        raise ValueError(f"{label} melebihi batas 15 MB.")
+        raise ValueError(f"{label} exceeds the 15 MB limit.")
     try:
         with Image.open(upload) as image:
             if image.format not in EXTENSIONS or image.width * image.height > MAX_PIXELS:
@@ -98,7 +101,7 @@ def photo_preview(upload, label):
             buffer = io.BytesIO()
             preview.save(buffer, format="JPEG", quality=90)
     except (Image.DecompressionBombError, UnidentifiedImageError, OSError, SyntaxError) as error:
-        raise ValueError(f"{label} rusak atau tidak bisa dibaca.") from error
+        raise ValueError(f"{label} is corrupt or unreadable.") from error
     data = {
         "image": "data:image/jpeg;base64," + base64.b64encode(buffer.getbuffer()).decode("ascii"),
         "width": preview.width,
@@ -198,8 +201,8 @@ def save_selection(image_path, mask_path, selection):
 def run_demo(image_upload, background_upload, mask_upload, selection, sigma, levels, radius, size):
     with TemporaryDirectory(prefix="matting-demo-") as temporary:
         directory = Path(temporary)
-        image = save_upload(image_upload, "Foto objek", directory, "image", ("JPEG", "PNG"))
-        background = save_upload(background_upload, "Foto latar", directory, "background", ("JPEG", "PNG"))
+        image = save_upload(image_upload, "Object photo", directory, "image", ("JPEG", "PNG"))
+        background = save_upload(background_upload, "Target background", directory, "background", ("JPEG", "PNG"))
         if mask_upload is not None:
             mask = save_upload(mask_upload, "Mask", directory, "mask", ("PNG",))
         elif selection is not None:
@@ -226,10 +229,15 @@ def run_demo(image_upload, background_upload, mask_upload, selection, sigma, lev
             error = next((line for line in completed.stderr.splitlines() if line.startswith("Gagal:")), None)
             if error:
                 message = error.removeprefix("Gagal:").strip()
-                if mask.name == "auto_mask.png" and "ketiga wilayah" in message:
-                    message += " Jika Auto mask tidak sesuai, pilih Seleksi objek atau Upload mask."
-                raise ValueError(message)
-            raise RuntimeError("Pipeline berhenti sebelum selesai.", completed.stderr)
+                if message == "Mask harus dapat dibaca dan berukuran sama dengan foto":
+                    raise ValueError("The mask must be readable and match the object photo dimensions.")
+                if message.startswith("Trimap tidak memiliki ketiga wilayah"):
+                    hint = (" Try Object selection or upload a mask." if mask.name == "auto_mask.png"
+                            else " Refine the mask, reduce the trimap radius, or increase the processing resolution.")
+                    raise ValueError("The trimap needs foreground, background, and unknown pixels." + hint)
+                if message == "Alpha harus memiliki area foreground dan background":
+                    raise ValueError("The alpha matte needs both foreground and background pixels.")
+            raise RuntimeError("The pipeline stopped before completing.", completed.stderr)
         artifacts = {name: (output / name).read_bytes() for name in ARTIFACTS}
         if mask_upload is None:
             artifacts[mask.name] = mask.read_bytes()
@@ -355,9 +363,10 @@ def open_mask_editor(file_id, preview, selection):
 
 
 st.title("Matting & Compositing")
-st.caption("Closed-form matting · Alpha blending · Laplacian pyramid blending")
+st.caption("Extract an object and compare four ways to blend it into a new background.")
 st.html("""
     <style>
+        [data-testid="stMainBlockContainer"] { max-width: 76rem; padding-top: 4rem; }
         .st-key-photo_uploads [data-testid="stFileUploaderDropzone"] {
             position: relative;
             min-block-size: 9rem;
@@ -369,9 +378,12 @@ st.html("""
             border: 1px dashed color-mix(in srgb, currentColor 55%, transparent);
             border-radius: 14px;
         }
-        .st-key-photo_uploads [data-testid="stFileUploaderDropzone"]:hover,
-        .st-key-photo_uploads [data-testid="stFileUploaderDropzone"]:focus-within {
+        .st-key-photo_uploads [data-testid="stFileUploaderDropzone"]:hover {
             border-color: currentColor;
+        }
+        .st-key-photo_uploads [data-testid="stFileUploaderDropzone"]:focus-within {
+            outline: 2px solid var(--st-primary-color, currentColor);
+            outline-offset: 2px;
         }
         .st-key-photo_uploads [data-testid="stFileUploaderDropzoneInstructions"] {
             position: absolute;
@@ -382,28 +394,33 @@ st.html("""
     </style>
 """)
 
-inputs, parameters = st.columns([3, 2], gap="large")
-mask = selection = None
+inputs, settings_panel = st.columns([3, 2], gap="medium")
+mask = selection = mask_issue = None
 with inputs:
+    st.subheader("Inputs")
     with st.container(key="photo_uploads"):
         object_column, background_column = st.columns(2)
         with object_column:
-            image, object_preview = photo_uploader("Foto objek")
+            image, object_preview = photo_uploader("Object photo")
         with background_column:
-            background, _ = photo_uploader("Foto latar target")
+            background, _ = photo_uploader("Target background")
     selected_file, saved_mask = st.session_state.get("applied_selection", (None, None))
     if image is None or selected_file != image.file_id:
         st.session_state.pop("applied_selection", None)
         saved_mask = None
-    mask_mode = st.radio("Sumber mask", ["Auto mask", "Seleksi objek", "Upload mask"], horizontal=True)
+    mask_mode = st.radio("Mask source", ["Auto mask", "Object selection", "Upload mask"], horizontal=True)
     if mask_mode == "Auto mask":
-        st.caption("Mask dibuat otomatis dari foto objek.")
+        st.caption("The mask is generated from the object photo.")
     elif mask_mode == "Upload mask":
-        mask = st.file_uploader("Mask hitam-putih", type=["png"], max_upload_size=15,
-                                help="Mask harus seukuran foto objek; putih = objek.")
-    elif mask_mode == "Seleksi objek":
+        mask = st.file_uploader("Black-and-white mask", type=["png"], max_upload_size=15,
+                                help="Use the same dimensions as the object photo. White marks the object.")
+        if mask is not None and image is not None:
+            mask_issue = uploaded_mask_issue(mask, object_preview["original_size"])
+            if mask_issue:
+                st.error(mask_issue)
+    elif mask_mode == "Object selection":
         if image is None:
-            st.caption("Unggah foto objek untuk membuka editor.")
+            st.caption("Upload an object photo to open the editor.")
         else:
             selection = saved_mask
             editor_label = "Edit selection" if selection is not None else "Open mask editor"
@@ -411,71 +428,91 @@ with inputs:
                 st.session_state.pop("region_detection", None)
                 open_mask_editor(image.file_id, object_preview, selection)
             if selection is not None:
-                st.caption("Mask manual siap dipakai.")
-with parameters:
-    st.subheader("Parameter")
-    st.caption("Ubah parameter untuk menyesuaikan tepi objek dan hasil blending.")
+                st.caption("Selection mask is ready.")
+with settings_panel, st.container(border=True):
+    st.subheader("Settings")
     sigma = st.slider("Feathering sigma", 0.0, 4.0, 1.0, 0.25,
-                      help="Sigma lebih besar melembutkan tepi pada alpha blending. Nilai 0 menonaktifkan feathering.")
+                      help="Higher values soften edges in alpha blending. Set to 0 to disable feathering.")
     levels = st.slider("Laplacian pyramid levels", 1, 5, 5,
-                       help="Lebih banyak level memperluas transisi blending. Pada objek tipis, detail tepi bisa berkurang atau muncul halo effect.")
-    radius = st.slider("Radius trimap (px)", 1, 8, 3,
-                       help="Radius lebih besar memperlebar wilayah unknown di sekitar batas mask.")
-    size = st.selectbox("Sisi terpanjang gambar kerja (px)", [256, 384, 512, 640], index=1)
+                       help="More levels widen the blending transition, but can blur thin edges or create halos.")
+    radius = st.slider("Trimap radius (px)", 1, 8, 3,
+                       help="A larger radius widens the unknown region around the mask boundary.")
+    size = st.selectbox("Processing resolution (px)", [256, 384, 512, 640], index=1,
+                        help="Caps the longest side without changing the aspect ratio or enlarging smaller photos.")
 
-submitted = st.button("Jalankan pipeline", type="primary")
+    missing = None
+    if image is None and background is None:
+        missing = "Upload both photos to run the pipeline."
+    elif image is None:
+        missing = "Upload an object photo to continue."
+    elif background is None:
+        missing = "Upload a target background to continue."
+    elif mask_mode == "Upload mask" and (mask is None or mask_issue):
+        missing = "Upload a valid black-and-white mask to continue."
+    elif mask_mode == "Object selection" and selection is None:
+        missing = "Open the mask editor and apply a selection to continue."
 
-if submitted:
-    st.session_state.pop("demo_result", None)
-    if image is None or background is None:
-        st.error("Unggah foto objek dan foto latar sebelum menjalankan pipeline.")
-    elif mask_mode == "Upload mask" and mask is None:
-        st.error("Unggah mask hitam-putih atau pilih mode Auto mask.")
-    elif mask_mode == "Seleksi objek" and selection is None:
-        st.error("Buka editor mask, tandai objek, lalu klik Pakai seleksi.")
-    else:
-        progress = (
-            "Membuat Auto mask, menghitung alpha matte, dan membuat komposit…"
-            if mask_mode == "Auto mask" else "Menghitung alpha matte dan membuat empat komposit…"
-        )
+    params = (sigma, levels, radius, size)
+    signature = (
+        image.file_id if image else None, background.file_id if background else None,
+        mask_mode, mask.file_id if mask else selection, params,
+    )
+    if missing:
+        st.caption(missing)
+    if st.button("Run pipeline", type="primary", width="stretch", disabled=missing is not None,
+                 icon=":material/play_arrow:"):
+        progress = "Generating a mask and four composites…" if mask_mode == "Auto mask" else "Generating four composites…"
         with st.spinner(progress, show_time=True):
             try:
-                artifacts = run_demo(image, background, mask, selection, sigma, levels, radius, size)
+                artifacts = run_demo(image, background, mask, selection, *params)
             except ValueError as error:
                 st.error(str(error))
             except subprocess.TimeoutExpired:
-                st.error("Pemrosesan melebihi 90 detik. Kurangi ukuran gambar kerja, lalu coba lagi.")
+                st.error("Processing exceeded 90 seconds. Lower the processing resolution and try again.")
             except (OSError, RuntimeError) as error:
-                st.error("Pipeline gagal. Periksa dependensi dan pesan teknis sebelum mencoba lagi.")
-                with st.expander("Pesan teknis"):
+                st.error("The pipeline failed. Check the technical details before trying again.")
+                with st.expander("Technical details"):
                     st.code(str(error.args[-1]) or str(error))
             else:
-                st.session_state.demo_result = (artifacts, (sigma, levels, radius, size))
+                st.session_state.latest_run = (signature, artifacts, image.name, background.name)
 
 st.divider()
-st.header("Hasil")
-if "demo_result" not in st.session_state:
-    st.caption("Setelah pipeline selesai, empat komposit, alpha matte, dan zoom tepi tampil di sini.")
+st.header("Results")
+if "latest_run" not in st.session_state:
+    with st.container(border=True):
+        st.markdown("**No results yet**")
+        st.caption("Run the pipeline to compare four composites, inspect the mask, and download the results.")
 else:
-    artifacts, (used_sigma, used_levels, used_radius, used_size) = st.session_state.demo_result
-    generated_masks = {"auto_mask.png": "Auto mask (U²-Netp)", "selection_mask.png": "Seleksi objek"}
+    used_signature, artifacts, object_name, background_name = st.session_state.latest_run
+    used_sigma, used_levels, used_radius, used_size = used_signature[-1]
+    generated_masks = {"auto_mask.png": "Auto mask (U²-Netp)", "selection_mask.png": "Object selection"}
     generated_file = next((name for name in generated_masks if name in artifacts), None)
-    mask_source = generated_masks.get(generated_file, "Mask unggahan")
-    st.caption(f"Hasil terakhir · {mask_source} · Sigma {used_sigma:g} · {used_levels} pyramid levels · "
-               f"Radius {used_radius} px · Sisi terpanjang {used_size} px")
-    composites, stages, detail = st.tabs(["Komposit", "Mask dan alpha matte", "Zoom tepi"])
+    mask_source = generated_masks.get(generated_file, "Uploaded mask")
+    if signature != used_signature:
+        st.warning("Inputs or settings changed. The results and downloads below are from the previous run.")
+    st.caption(f"Last run · {mask_source} · Sigma {used_sigma:g} · {used_levels} pyramid levels · "
+               f"Radius {used_radius} px · Max processing resolution {used_size} px")
+    st.text(f"{object_name} → {background_name}")
+    st.download_button("Download all results (.zip)", data=lambda: zip_results(artifacts),
+                       file_name="matting-results.zip", mime="application/zip", on_click="ignore",
+                       icon=":material/download:")
+    composites, stages, detail = st.tabs(["Composites", "Mask and alpha matte", "Edge close-up"])
     with composites:
         for start in (0, 2):
             for column, (name, label) in zip(st.columns(2), COMPOSITES[start:start + 2], strict=True):
                 column.image(artifacts[name], caption=label)
     with stages:
-        for column, (name, label) in zip(st.columns(3), STAGES, strict=True):
-            column.image(artifacts[name], caption=label)
+        for start in (0, 2):
+            for column, (name, label) in zip(st.columns(2), STAGES[start:start + 2], strict=True):
+                column.image(artifacts[name], caption=label)
+        foreground_download, mask_download = st.columns(2)
+        foreground_download.download_button(
+            "Download foreground (.png)", artifacts["foreground.png"],
+            file_name="foreground.png", mime="image/png", on_click="ignore", icon=":material/download:",
+        )
         if generated_file:
-            label = "Unduh Auto mask (.png)" if generated_file == "auto_mask.png" else "Unduh mask seleksi (.png)"
-            st.download_button(label, data=artifacts[generated_file],
-                               file_name=generated_file, mime="image/png", on_click="ignore")
+            label = "Download auto mask (.png)" if generated_file == "auto_mask.png" else "Download selection mask (.png)"
+            mask_download.download_button(label, data=artifacts[generated_file],
+                                          file_name=generated_file, mime="image/png", on_click="ignore")
     with detail:
-        st.image(artifacts["edge_zoom.png"], caption="Area objek yang sama pada keempat komposit.")
-    st.download_button("Unduh semua hasil (.zip)", data=zip_results(artifacts),
-                       file_name="matting-results.zip", mime="application/zip", on_click="ignore")
+        st.image(artifacts["edge_zoom.png"], caption="The same object region in all four composites.")
