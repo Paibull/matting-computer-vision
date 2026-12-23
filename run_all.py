@@ -4,6 +4,35 @@ import os
 from pathlib import Path
 
 
+def _print_outputs(output_dir: Path, full_experiment: bool) -> None:
+    output_dir = output_dir.resolve()
+    print(f"Hasil: {output_dir}")
+    if full_experiment:
+        outputs = {
+            "result-grid": "set_grids/all_sets_grid.png",
+            "zoom": "set_grids/all_sets_zoom.png",
+            "metric": "survey/glass_reconstruction_scores.csv",
+            "metric-alpha": "alpha_scores.csv",
+            "metric-lab": "survey/lab_before_after.csv",
+            "metric-level": "pyramid_ablation_scores.csv",
+            "ablation-level": "pyramid_ablation.png",
+            "survey": "survey/votes.csv",
+            "survey-images": "survey/survey_images.zip",
+            "failure-cases": "failure_cases",
+        }
+    else:
+        outputs = {
+            "result-grid": "comparison.png",
+            "zoom": "edge_zoom.png",
+            "alpha-matte": "alpha.png",
+            "foreground": "foreground.png",
+            "metric-lab": "lab_scores.csv",
+        }
+    outputs.update({"ablation-feathering": "ablation.png", "config": "config.json"})
+    for label, filename in outputs.items():
+        print(f"{label}: {output_dir / filename}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Jalankan eksperimen matting dengan foto bawaan repo, atau gunakan foto dan mask sendiri."
@@ -38,8 +67,7 @@ def main() -> None:
     try:
         from matting_pipeline import run_experiment
 
-        output_dir = run_experiment(options)
-        print(f"Hasil: {output_dir}")
+        _print_outputs(run_experiment(options), full_experiment=not any(inputs))
     except (OSError, ValueError) as error:
         parser.exit(1, f"Gagal: {error}\n")
 
