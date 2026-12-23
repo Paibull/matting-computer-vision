@@ -11,7 +11,7 @@ from zipfile import ZipFile
 import streamlit as st
 from PIL import Image, ImageChops, ImageOps, UnidentifiedImageError
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 MAX_BYTES = 15 * 1024 * 1024
 MAX_PIXELS = 32_000_000
 PREVIEW_SIZE = (1024, 720)
@@ -135,14 +135,22 @@ def photo_uploader(label):
     return upload, preview
 
 
-def uploaded_mask_issue(upload, expected_size):
+def uploaded_mask_issue(upload, expected_size, *, is_trimap):
     try:
         with Image.open(upload, formats=["PNG"]) as mask:
-            if mask.size != expected_size:
-                width, height = expected_size
+            width, height = expected_size
+            if is_trimap:
+                if max(mask.size) > 2048:
+                    return "Use a trimap up to 2048 px on the longest side."
+                if abs(mask.width * height - mask.height * width) > max(width, height):
+                    return "The trimap must have the same aspect ratio and orientation as the object photo."
+                values = mask.convert("L").getcolors(3)
+                if not values or {v for _, v in values} != {0, 128, 255}:
+                    return "Use all three gray levels: 0 for background, 128 for unknown edges and 255 for the object."
+            elif mask.size != expected_size:
                 return f"Upload a mask that matches the object photo ({width} × {height} px)."
-    except (Image.DecompressionBombError, OSError):
-        return "This mask is unreadable. Upload a black-and-white PNG."
+    except (Image.DecompressionBombError, OSError, SyntaxError):
+        return "Could not read the PNG. Choose a different file."
     return None
 
 
@@ -211,7 +219,7 @@ def save_selection(image_path, mask_path, selection):
     binary.resize(size, Image.Resampling.NEAREST).save(mask_path)
 
 
-def run_demo(image_upload, background_upload, mask_upload, selection, sigma, levels, radius, size, *, threshold_mask):
+def run_demo(image_upload, background_upload, mask_upload, selection, sigma, levels, radius, size, *, threshold_mask, is_trimap):
     with TemporaryDirectory(prefix="matting-demo-") as temporary:
         directory = Path(temporary)
         image = save_upload(image_upload, "Object photo", directory, "image", ("JPEG", "PNG"))
@@ -227,10 +235,12 @@ def run_demo(image_upload, background_upload, mask_upload, selection, sigma, lev
         output = directory / "output"
         command = [
             sys.executable, str(ROOT / "run_all.py"),
-            "--image", str(image), "--mask", str(mask), "--background", str(background),
-            "--feather-sigma", str(sigma), "--pyramid-levels", str(levels),
-            "--radius", str(radius), "--working-max-side", str(size), "--output-dir", str(output),
+            "--image", str(image), "--trimap" if is_trimap else "--mask", str(mask),
+            "--background", str(background), "--feather-sigma", str(sigma),
+            "--pyramid-levels", str(levels), "--output-dir", str(output),
         ]
+        if not is_trimap:
+            command.extend(["--radius", str(radius), "--working-max-side", str(size)])
         env = {**os.environ, "PYTHONUTF8": "1", "MPLBACKEND": "Agg"}
         for key in ("NUMBA_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
             env.setdefault(key, "2")
@@ -367,7 +377,7 @@ object_selector = st.components.v2.component(
         [role=status] { font-size: .9rem; }
         [role=status]:empty { margin-block-start: -.65rem; }
     """,
-    js=(ROOT / "selection_widget.js").read_text(encoding="utf-8"),
+    js=Path(__file__).with_name("selection_widget.js").read_text(encoding="utf-8"),
 )
 
 
@@ -444,15 +454,21 @@ with inputs:
         saved = st.session_state.get(key)
         if saved is not None and (image is None or saved[0] != image.file_id):
             st.session_state.pop(key)
-    mask_mode = st.radio("Mask source", ["Auto mask", "Object selection", "Grayscale threshold", "Upload mask"],
-                         horizontal=True)
+    mask_mode = st.radio("Mask source", ["Auto mask", "Object selection", "Grayscale threshold",
+                                         "Upload mask", "Upload trimap"], horizontal=True)
+    is_trimap = mask_mode == "Upload trimap"
     if mask_mode == "Auto mask":
         st.caption("The mask is generated from the object photo.")
-    elif mask_mode == "Upload mask":
-        mask = st.file_uploader("Black-and-white mask", type=["png"], max_upload_size=15,
-                                help="Use the same dimensions as the object photo. White marks the object.")
+    elif mask_mode == "Upload mask" or is_trimap:
+        if is_trimap:
+            st.caption("Use black for the background, gray (128) for unknown edges and white for the object.")
+        mask = st.file_uploader(
+            "Trimap" if is_trimap else "Black-and-white mask", type=["png"], max_upload_size=15,
+            help=("Match the photo’s orientation and aspect ratio. Longest side: 2048 px or less."
+                  if is_trimap else "Use the same dimensions as the object photo. White marks the object."),
+        )
         if mask is not None and image is not None:
-            mask_issue = uploaded_mask_issue(mask, object_preview["original_size"])
+            mask_issue = uploaded_mask_issue(mask, object_preview["original_size"], is_trimap=is_trimap)
             if mask_issue:
                 st.error(mask_issue)
     else:
@@ -482,10 +498,14 @@ with settings_panel, st.container(border=True):
                       help="Higher values soften edges in alpha blending. Set to 0 to disable feathering.")
     levels = st.slider("Laplacian pyramid levels", 1, 5, 5,
                        help="More levels widen the blending transition, but can blur thin edges or create halos.")
-    radius = st.slider("Trimap radius (px)", 1, 8, 3,
-                       help="A larger radius widens the unknown region around the mask boundary.")
-    size = st.selectbox("Processing resolution (px)", [256, 384, 512, 640], index=1,
-                        help="Caps the longest side without changing the aspect ratio or enlarging smaller photos.")
+    if is_trimap:
+        radius = size = None
+        st.caption("The uploaded trimap sets the resolution and edge width. No extra erosion or dilation is applied.")
+    else:
+        radius = st.slider("Trimap radius (px)", 1, 8, 3,
+                           help="A larger radius widens the unknown region around the mask boundary.")
+        size = st.selectbox("Processing resolution (px)", [256, 384, 512, 640], index=1,
+                            help="Caps the longest side without changing the aspect ratio or enlarging smaller photos.")
 
     missing = None
     if image is None and background is None:
@@ -494,15 +514,15 @@ with settings_panel, st.container(border=True):
         missing = "Upload an object photo to continue."
     elif background is None:
         missing = "Upload a target background to continue."
-    elif mask_mode == "Upload mask" and (mask is None or mask_issue):
-        missing = "Upload a valid black-and-white mask to continue."
+    elif (is_trimap or mask_mode == "Upload mask") and (mask is None or mask_issue):
+        missing = "Upload a valid trimap to continue." if is_trimap else "Upload a valid black-and-white mask to continue."
     elif mask_mode in ("Object selection", "Grayscale threshold") and selection is None:
         missing = "Open the mask editor and apply a selection to continue."
 
     params = (sigma, levels, radius, size)
     signature = (
         image.file_id if image else None, background.file_id if background else None,
-        mask_mode, mask.file_id if mask else selection, params,
+        mask_mode, mask.file_id if mask else selection, threshold, params,
     )
     if missing:
         st.caption(missing)
@@ -511,11 +531,13 @@ with settings_panel, st.container(border=True):
         progress = "Generating a mask and four composites…" if mask_mode == "Auto mask" else "Generating four composites…"
         with st.spinner(progress, show_time=True):
             try:
-                artifacts = run_demo(image, background, mask, selection, *params)
+                artifacts = run_demo(image, background, mask, selection, *params,
+                                     threshold_mask=threshold is not None, is_trimap=is_trimap)
             except ValueError as error:
                 st.error(str(error))
             except subprocess.TimeoutExpired:
-                st.error("Processing exceeded 90 seconds. Lower the processing resolution and try again.")
+                st.error("Processing exceeded 90 seconds. Try a smaller trimap." if is_trimap else
+                         "Processing exceeded 90 seconds. Lower the processing resolution and try again.")
             except (OSError, RuntimeError) as error:
                 st.error("The pipeline failed. Check the technical details before trying again.")
                 with st.expander("Technical details"):
@@ -537,14 +559,17 @@ else:
         "threshold_mask.png": "Grayscale threshold",
     }
     generated_file = next((name for name in generated_masks if name in artifacts), None)
-    mask_source = generated_masks.get(generated_file, "Uploaded mask")
+    used_trimap = used_signature[2] == "Upload trimap"
+    mask_source = "Uploaded trimap" if used_trimap else generated_masks.get(generated_file, "Uploaded mask")
     if used_signature[-2] is not None:
         cutoff, polarity = used_signature[-2]
         mask_source = f"{mask_source} {cutoff} ({polarity})"
     if signature != used_signature:
         st.warning("Inputs or settings changed. The results and downloads below are from the previous run.")
-    st.caption(f"Last run · {mask_source} · Sigma {used_sigma:g} · {used_levels} pyramid levels · "
-               f"Radius {used_radius} px · Max processing resolution {used_size} px")
+    settings = f"Last run · {mask_source} · Sigma {used_sigma:g} · {used_levels} pyramid levels"
+    if not used_trimap:
+        settings += f" · Radius {used_radius} px · Max processing resolution {used_size} px"
+    st.caption(settings)
     st.text(f"{object_name} → {background_name}")
     st.download_button("Download all results (.zip)", data=lambda: zip_results(artifacts),
                        file_name="matting-results.zip", mime="application/zip", on_click="ignore",
@@ -557,13 +582,18 @@ else:
     with stages:
         for start in (0, 2):
             for column, (name, label) in zip(st.columns(2), STAGES[start:start + 2], strict=True):
+                if used_trimap and name == "mask.png":
+                    label = "Mask derived from alpha ≥ 0.5"
                 column.image(artifacts[name], caption=label)
         foreground_download, mask_download = st.columns(2)
         foreground_download.download_button(
             "Download foreground (.png)", artifacts["foreground.png"],
             file_name="foreground.png", mime="image/png", on_click="ignore", icon=":material/download:",
         )
-        if generated_file:
+        if used_trimap:
+            mask_download.download_button("Download alpha matte (.png)", artifacts["alpha.png"],
+                                          file_name="alpha.png", mime="image/png", on_click="ignore")
+        elif generated_file:
             label = {
                 "auto_mask.png": "Download auto mask (.png)",
                 "selection_mask.png": "Download selection mask (.png)",
