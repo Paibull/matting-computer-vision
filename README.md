@@ -82,7 +82,7 @@ Alpha blending tanpa Lab paling banyak dipilih **pada enam set ini**. Di sisi la
 
 ## Evaluasi dan hasil
 
-**Alpha matte.** SAD (*Sum of Absolute Differences*) dan MSE (*Mean Squared Error*) dihitung hanya pada area *unknown* di dua crop 200 × 200 px dari satu foto plastik. SAD bergantung pada jumlah piksel yang dihitung; MSE merata-ratakan error kuadrat. [Tabel alpha](results/evaluasi_alpha/alpha_scores.csv) harus dibaca sebagai pembandingan dengan acuan perkiraan: anotasi dibantu AI dari foto RGB dan belum diverifikasi manual.
+**Alpha matte.** SAD (*Sum of Absolute Differences*) dan MSE (*Mean Squared Error*) dihitung hanya pada area *unknown* di dua crop 200 × 200 px dari satu foto plastik. SAD bergantung pada jumlah piksel yang dihitung; MSE merata-ratakan error kuadrat. 
 
 **Composite.** PSNR (*Peak Signal-to-Noise Ratio*) dan SSIM (*Structural Similarity Index Measure*) lebih tinggi berarti lebih dekat ke acuan. Untuk LPIPS (*Learned Perceptual Image Patch Similarity*), yang lebih baik justru lebih rendah. Hanya **set 06** yang punya foto acuan sejajar. Gelas direkonstruksi pada meja yang sama; foto gelas juga menjadi sumber foreground dan perkiraan bayangannya. Lima set lainnya memindahkan objek ke latar baru, sehingga foto sumbernya bukan acuan yang sah untuk metrik ini.
 
