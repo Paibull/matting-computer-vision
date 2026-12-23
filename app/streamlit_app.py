@@ -578,7 +578,7 @@ else:
     with composites:
         for start in (0, 2):
             for column, (name, label) in zip(st.columns(2), COMPOSITES[start:start + 2], strict=True):
-                column.image(artifacts[name], caption=label)
+                column.image(artifacts[name], caption=label, width=320)
     with stages:
         for start in (0, 2):
             for column, (name, label) in zip(st.columns(2), STAGES[start:start + 2], strict=True):
