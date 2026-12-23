@@ -1,4 +1,4 @@
-Set,Objek — latar,Kondisi,Kanal,Mean FG,Mean BG,Selisih mean,Std FG,Std BG,Selisih std
+Set,Objek — latar,Kondisi,Kanal,Mean FG,Mean BG,Mean difference,Std FG,Std BG,Std difference
 set_01,Plastik — meja gelap,Sebelum,L,62.98524,46.32011,16.66513,10.105456,7.6027193,2.502737
 set_01,Plastik — meja gelap,Sebelum,a,-0.90177757,1.6430677,2.5448453,1.583758,1.3119111,0.2718469
 set_01,Plastik — meja gelap,Sebelum,b,1.7257625,3.786326,2.0605636,1.8863629,2.808265,0.92190206

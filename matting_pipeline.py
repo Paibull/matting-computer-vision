@@ -224,10 +224,10 @@ class LabHarmonizer:
                     "Kanal": channel,
                     "Mean FG": mean[i],
                     "Mean BG": bg_mean[i],
-                    "Selisih mean": abs(mean[i] - bg_mean[i]),
+                    "Mean difference": abs(mean[i] - bg_mean[i]),
                     "Std FG": std[i],
                     "Std BG": bg_std[i],
-                    "Selisih std": abs(std[i] - bg_std[i]),
+                    "Std difference": abs(std[i] - bg_std[i]),
                 })
         return adjusted, rows
 
@@ -246,19 +246,19 @@ def score_alpha_crops(estimate, trimap, crops):
         path = crop["path"]
         reference = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
         if reference is None or reference.shape != (200, 200) or reference.dtype != np.uint8:
-            raise ValueError(f"Acuan alpha harus berupa grayscale 8-bit 200 × 200 piksel: {path}")
+            raise ValueError(f"Alpha reference harus berupa grayscale 8-bit 200 × 200 piksel: {path}")
         x, y = crop["x"], crop["y"]
         region = (slice(y, y + 200), slice(x, x + 200))
         prediction = estimate[region]
         unknown = trimap[region] == 128
         if prediction.shape != reference.shape or not unknown.any():
-            raise ValueError(f"Crop harus berada dalam gambar dan memuat wilayah unknown: {path}")
+            raise ValueError(f"Crop harus berada dalam gambar dan memuat unknown region: {path}")
         difference = prediction[unknown] - reference[unknown].astype(np.float64) / 255.0
         rows.append({
             "Acuan": path.name,
             "X": x,
             "Y": y,
-            "Piksel unknown": np.count_nonzero(unknown),
+            "Unknown pixels": np.count_nonzero(unknown),
             "SAD": np.abs(difference).sum(),
             "MSE": np.mean(difference ** 2),
         })
@@ -518,7 +518,7 @@ def run_experiment(options: dict) -> Path:
     foreground_u8 = np.rint(foreground * 255).astype(np.uint8)
     save_image(output_dir / "foreground.png", np.dstack((foreground_u8[..., ::-1], alpha_u8)))
 
-    # Komposit dan harmonisasi Lab
+    # Composite dan Lab harmonization
     background_original = cv2.imread(str(background_path))
     if background_original is None:
         raise FileNotFoundError(f"Latar tidak dapat dibaca: {background_path}")
@@ -583,7 +583,7 @@ def run_experiment(options: dict) -> Path:
     fig.savefig(output_dir / "edge_zoom.png", dpi=110)
     plt.close(fig)
 
-    # Evaluasi alpha matte dan komposit
+    # Evaluasi alpha matte dan composite
     if run_survey:
         annotation_dir = PROJECT_DIR / "data" / "alpha_crops"
         annotations = json.loads((annotation_dir / "annotations.json").read_text(encoding="utf-8"))
@@ -617,16 +617,16 @@ def run_experiment(options: dict) -> Path:
     ablation_rows = []
     for sigma in (0.0, 1.0, 2.0, 4.0):
         candidate = Compositor.alpha_blend(foreground, background, alpha, sigma)
-        row = {"Sigma": sigma, "Gradien batas": Ablation.boundary_gradient(candidate, alpha)}
+        row = {"Sigma": sigma, "Mean edge gradient": Ablation.boundary_gradient(candidate, alpha)}
         if reference is not None:
             row.update(metrics.compare(reference, candidate))
         ablation_rows.append(row)
     ablation_scores = pd.DataFrame(ablation_rows)
     fig, axis = plt.subplots(figsize=(7, 4))
-    axis.plot(ablation_scores["Sigma"], ablation_scores["Gradien batas"], marker="o")
+    axis.plot(ablation_scores["Sigma"], ablation_scores["Mean edge gradient"], marker="o")
     axis.set_xlabel("Sigma feathering")
-    axis.set_ylabel("Rata-rata gradien batas")
-    axis.set_title("Ablation Feathering")
+    axis.set_ylabel("Mean edge gradient")
+    axis.set_title("Feathering ablation")
     axis.grid(True, alpha=0.3)
     fig.tight_layout()
     fig.savefig(output_dir / "ablation.png", dpi=110)
@@ -689,7 +689,7 @@ def run_experiment(options: dict) -> Path:
         ear_crop = ear_rgba[y:y+h, x:x+w]
         save_image(ear_dir / "earphone.png", cv2.cvtColor(ear_crop, cv2.COLOR_RGBA2BGRA))
 
-    # Komposit untuk enam set survei
+    # Composite untuk enam set survei
     if run_survey:
         survey_dir = output_dir / "survey"
         form_dir = survey_dir / "images"
@@ -763,7 +763,7 @@ def run_experiment(options: dict) -> Path:
 
     # Statistik warna dan hasil survei
     if run_survey:
-        gaps = survey_lab_scores.pivot(index=["Set", "Kanal"], columns="Kondisi", values=["Selisih mean", "Selisih std"])
+        gaps = survey_lab_scores.pivot(index=["Set", "Kanal"], columns="Kondisi", values=["Mean difference", "Std difference"])
         smaller = gaps.xs("Sesudah", level=1, axis=1) < gaps.xs("Sebelum", level=1, axis=1)
         gaps.to_csv(survey_dir / "lab_before_after.csv")
 

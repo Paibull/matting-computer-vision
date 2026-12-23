@@ -1,4 +1,4 @@
-Kondisi,Kanal,Mean FG,Mean BG,Selisih mean,Std FG,Std BG,Selisih std
+Kondisi,Kanal,Mean FG,Mean BG,Mean difference,Std FG,Std BG,Std difference
 Sebelum,L,86.25554,27.250404,59.005135,2.1924856,13.10478,10.912294
 Sebelum,a,3.9987922,1.0786009,2.9201913,1.2542487,9.981702,8.727453
 Sebelum,b,4.158696,1.3708793,2.787817,3.1967638,6.42444,3.2276762
