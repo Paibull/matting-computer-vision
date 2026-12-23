@@ -13,6 +13,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
+from PIL import Image as GridImage
 from pymatting import estimate_alpha_cf, estimate_foreground_ml
 from skimage.metrics import peak_signal_noise_ratio, structural_similarity
 
@@ -24,6 +25,7 @@ Rectangle = tuple[int, int, int, int]
 SURVEY_SEED = 42
 SURVEY_SIGMA = 0.8
 SURVEY_LEVELS = 3
+PYRAMID_ABLATION_LEVELS = (1, 2, 3, 5)
 
 
 def save_image(path: Path, image: Image) -> None:
@@ -289,6 +291,28 @@ class ImageMetrics:
         }
 
 
+def save_pyramid_ablation(candidates, reference, regions, compare, output_dir):
+    rows = []
+    for level, candidate in candidates:
+        image = np.rint(candidate * 255).astype(np.float32) / 255
+        for scope, region in regions.items():
+            rows.append({"Level": level, "Wilayah": scope, **compare(reference[region], image[region])})
+    scores = pd.DataFrame(rows)
+    scores.to_csv(output_dir / "pyramid_ablation_scores.csv", index=False)
+
+    area = scores.loc[scores["Wilayah"] == "Area gelas"]
+    metrics = {"PSNR": "PSNR (dB) ↑", "SSIM": "SSIM ↑", "LPIPS": "LPIPS ↓"}
+    fig, axes = plt.subplots(1, 3, figsize=(10, 3.2), sharex=True, layout="constrained")
+    fig.suptitle("Ablation level Laplacian · Area gelas (set 06)", fontweight="semibold")
+    for axis, (metric, title) in zip(axes, metrics.items(), strict=True):
+        axis.plot(area["Level"], area[metric], marker="o")
+        axis.set(ylabel=title, xlabel="Level Laplacian", xticks=area["Level"].to_numpy())
+        axis.grid(alpha=0.25)
+    fig.savefig(output_dir / "pyramid_ablation.png", dpi=120)
+    plt.close(fig)
+    return scores
+
+
 class Ablation:
     @staticmethod
     def boundary_gradient(image, alpha):
@@ -326,13 +350,13 @@ class SurveyCase:
 
 
 SURVEY_CASES = (
-    SurveyCase("set_01", "Plastik — meja gelap", "20261216_111912", "20261216_104514", 380, 0.37),
-    SurveyCase("set_02", "Plastik — keset", "20261216_111912", "20261216_110338", 380),
-    SurveyCase("set_03", "Earphone — meja gelap", "20261216_104509", "20261216_104514", 440, 0.37),
-    SurveyCase("set_04", "Kabel USB — kain", "20261214_105522", "20261216_110652", 335, 0.44),
-    SurveyCase("set_05", "Lanyard — kain", "20261216_110431", "20261216_104644", 350, 0.76, (0.45, 0.59)),
+    SurveyCase("set_01", "Plastik — meja gelap", "fg_plastik_latar_gelap", "bg_meja_gelap", 380, 0.37),
+    SurveyCase("set_02", "Plastik — keset", "fg_plastik_latar_gelap", "bg_keset", 380),
+    SurveyCase("set_03", "Earphone — meja gelap", "fg_earphone", "bg_meja_gelap", 440, 0.37),
+    SurveyCase("set_04", "Kabel USB — kain", "fg_kabel_usb", "bg_kain", 335, 0.44),
+    SurveyCase("set_05", "Lanyard — lantai terang", "fg_lanyard", "bg_lantai_terang", 350, 0.76, (0.45, 0.59)),
     SurveyCase(
-        "set_06", "Gelas — meja terang", "20261216_010032", "20261216_010033", None, 0.51,
+        "set_06", "Gelas — meja terang", "fg_gelas", "bg_meja_terang_gelas", None, 0.51,
         shadow_outline=(
             (0.200, 0.535), (0.266, 0.495), (0.360, 0.460), (0.466, 0.464),
             (0.524, 0.501), (0.511, 0.545), (0.458, 0.574), (0.397, 0.610),
@@ -365,7 +389,7 @@ def apply_captured_shadow(
     return background * (1 - loss[..., None])
 
 
-def render(case, cutout, sigma, levels, canvas_size=640):
+def _prepare_scene(case, cutout, canvas_size=640):
     background_path = RAW / f"{case.background}.jpg"
     photo = MaskBuilder.from_path(background_path).image
     height, width = photo.shape[:2]
@@ -427,13 +451,70 @@ def render(case, cutout, sigma, levels, canvas_size=640):
         background = apply_captured_shadow(
             background, cutout.source_luma, cutout.trimap, case.shadow_outline
         )
-    candidates = {
-        "Alpha blending": Compositor.alpha_blend(foreground_canvas, background, alpha_canvas, sigma),
-        "Laplacian pyramid": Compositor.laplacian_blend(foreground_canvas, background, alpha_canvas, levels),
-        "Alpha + Lab": Compositor.alpha_blend(harmonized, background, alpha_canvas, sigma),
-        "Laplacian + Lab": Compositor.laplacian_blend(harmonized, background, alpha_canvas, levels),
-    }
-    return candidates, lab_rows, alpha_canvas
+    return foreground_canvas, background, alpha_canvas, harmonized, lab_rows
+
+
+def _save_set_grids(directory, case, working, cutout, mask, target, case_alpha, candidates):
+    source_rgb = cv2.cvtColor(working, cv2.COLOR_BGR2RGB)
+    alpha = np.zeros_like(cutout.trimap, dtype=np.float32)
+    alpha[cutout.region] = cutout.alpha
+    isolated = np.full((*alpha.shape, 3), 0.9, dtype=np.float32)
+    isolated[cutout.region] += (cutout.foreground - 0.9) * cutout.alpha[..., None]
+
+    mask_title = "Binary mask"
+    if mask is None:
+        mask = cutout.trimap == 255
+        mask_title = "FG pasti dari trimap"
+    source_panels = (
+        ("Foto objek / acuan" if case.object_extent is None else "Foto objek", source_rgb),
+        (mask_title, mask),
+        ("Trimap", cutout.trimap),
+        ("Alpha matte", alpha),
+        ("Objek tanpa latar", isolated),
+    )
+
+    directory.mkdir(exist_ok=True)
+    full = (slice(None), slice(None))
+    for suffix, caption, source_area, target_area in (
+        ("grid", "Pipeline dan hasil composite", full, full),
+        ("zoom", "Zoom objek dan batas", cutout.region, object_region(case_alpha)),
+    ):
+        fig = plt.figure(figsize=(13, 7.5), layout="constrained")
+        fig.suptitle(f"Eksperimen {case.case_id[-2:]} · {case.title}\n{caption}", fontweight="bold")
+        top, bottom = fig.add_gridspec(2, 1, height_ratios=(1, 1.25))
+        top_panels = [(title, image[source_area]) for title, image in source_panels]
+        top_panels.append(("Latar", target[target_area]))
+        bottom_panels = [(title, image[target_area]) for title, image in candidates.items()]
+        for slot, panels in ((top, top_panels), (bottom, bottom_panels)):
+            axes = slot.subgridspec(1, len(panels))
+            for col, (title, image) in enumerate(panels):
+                axis = fig.add_subplot(axes[0, col])
+                limit = 255 if image.dtype == np.uint8 else 1
+                axis.imshow(image, cmap="gray", vmin=0, vmax=limit, interpolation="nearest")
+                axis.set_title(title, fontsize=10)
+                axis.axis("off")
+        fig.savefig(directory / f"{case.case_id}_{suffix}.png", dpi=110)
+        plt.close(fig)
+
+
+def _save_all_set_grid(directory: Path, view: str) -> Path:
+    with GridImage.open(directory / f"{SURVEY_CASES[0].case_id}_{view}.png") as first:
+        width, height = first.size
+
+    columns = 2
+    rows = (len(SURVEY_CASES) + columns - 1) // columns
+    gap = 18
+    overview = GridImage.new(
+        "RGB", (columns * (width + gap) + gap, rows * (height + gap) + gap), "#e8eaed"
+    )
+    for index, case in enumerate(SURVEY_CASES):
+        row, col = divmod(index, columns)
+        with GridImage.open(directory / f"{case.case_id}_{view}.png") as grid:
+            overview.paste(grid, (gap + col * (width + gap), gap + row * (height + gap)))
+
+    path = directory / f"all_sets_{view}.png"
+    overview.save(path)
+    return path
 
 
 def summarize_responses(path: Path, assignments: pd.DataFrame) -> pd.DataFrame:
@@ -456,8 +537,8 @@ def summarize_responses(path: Path, assignments: pd.DataFrame) -> pd.DataFrame:
 
 
 def run_experiment(options: dict) -> Path:
-    image_path = options.get("image", RAW / "20261216_110319.jpg")
-    background_path = options.get("background", RAW / "20261216_110338.jpg")
+    image_path = options.get("image", RAW / "fg_objek_putih.jpg")
+    background_path = options.get("background", RAW / "bg_keset.jpg")
     mask_path = options.get("mask")
     reference_path = options.get("reference")  # Opsional: foto acuan sejajar dengan latar sasaran.
     trimap_path = options.get("trimap")
@@ -671,7 +752,7 @@ def run_experiment(options: dict) -> Path:
 
     if run_survey:
         ear_dir = output_dir / "earphone"
-        ear_photo = MaskBuilder.from_path(RAW / "20261216_104509.jpg").image
+        ear_photo = MaskBuilder.from_path(RAW / "fg_earphone.jpg").image
         ear_mask = cv2.resize(outline, ear_photo.shape[1::-1], interpolation=cv2.INTER_NEAREST)
         ear_trimap = np.zeros_like(outline)
         ear_trimap[cv2.dilate(outline, kernel(7)) > 0] = 128
@@ -693,7 +774,9 @@ def run_experiment(options: dict) -> Path:
     if run_survey:
         survey_dir = output_dir / "survey"
         form_dir = survey_dir / "images"
-        cutouts = {"20261216_104509": ear}
+        cutouts = {"fg_earphone": ear}
+        working_sources = {"fg_earphone": ear_working}
+        ear_mask_working = cv2.resize(ear_mask, ear_guide.shape[::-1], interpolation=cv2.INTER_NEAREST)
         if reference is None:
             metrics = ImageMetrics()
         generator = np.random.default_rng(SURVEY_SEED)
@@ -706,9 +789,19 @@ def run_experiment(options: dict) -> Path:
                 photo = MaskBuilder.from_path(RAW / f"{case.source}.jpg").image
                 path = PROJECT_DIR / "data/survey_trimaps" / f"{case.source}.png"
                 working, guide = read_trimap(photo, path)
+                working_sources[case.source] = working
                 cutouts[case.source] = estimate_cutout(working, guide, bool(case.shadow_outline))
-            candidates, case_lab_rows, case_alpha = render(
-                case, cutouts[case.source], SURVEY_SIGMA, SURVEY_LEVELS
+            cutout = cutouts[case.source]
+            placed, target, case_alpha, matched, case_lab_rows = _prepare_scene(case, cutout)
+            candidates = {
+                "Alpha blending": Compositor.alpha_blend(placed, target, case_alpha, SURVEY_SIGMA),
+                "Laplacian pyramid": Compositor.laplacian_blend(placed, target, case_alpha, SURVEY_LEVELS),
+                "Alpha + Lab": Compositor.alpha_blend(matched, target, case_alpha, SURVEY_SIGMA),
+                "Laplacian + Lab": Compositor.laplacian_blend(matched, target, case_alpha, SURVEY_LEVELS),
+            }
+            _save_set_grids(
+                output_dir / "set_grids", case, working_sources[case.source], cutout,
+                ear_mask_working if case.source == "fg_earphone" else None, target, case_alpha, candidates,
             )
             survey_lab_rows.extend({"Set": case.case_id, "Objek — latar": case.title, **row} for row in case_lab_rows)
             height, width = case_alpha.shape
@@ -722,7 +815,18 @@ def run_experiment(options: dict) -> Path:
                     "Seluruh citra": (slice(0, height), slice(0, width)),
                     "Area gelas": object_region(case_alpha),
                 }
-            figure, axes = plt.subplots(2, 2, figsize=(8, 8 * height / width), layout="constrained")
+                baseline = candidates["Laplacian pyramid"]
+                pyramid_candidates = (
+                    (
+                        level,
+                        baseline if level == SURVEY_LEVELS else
+                        Compositor.laplacian_blend(placed, target, case_alpha, level),
+                    )
+                    for level in PYRAMID_ABLATION_LEVELS
+                )
+                save_pyramid_ablation(pyramid_candidates, glass_reference, regions, metrics.compare, output_dir)
+            figure, axes = plt.subplots(1, 4, figsize=(12, 3 * height / width + 0.65), layout="constrained")
+            figure.suptitle(f"Eksperimen {case.case_id[-2:]} · {case.title}", fontweight="semibold")
             for axis, letter, method in zip(axes.flat, "ABCD", generator.permutation(list(candidates))):
                 image = np.rint(candidates[method] * 255).astype(np.uint8)
                 save_image(form_dir / case.case_id / f"{letter}.png", cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
@@ -749,8 +853,11 @@ def run_experiment(options: dict) -> Path:
                     "choice": letter,
                     "method": method,
                 })
-            figure.savefig(survey_dir / f"{case.case_id}.jpg", dpi=108)
+            figure.savefig(survey_dir / f"{case.case_id}.png", dpi=108)
             plt.close(figure)
+
+        for view in ("grid", "zoom"):
+            _save_all_set_grid(output_dir / "set_grids", view)
 
         assignments = pd.DataFrame(assignment_rows)
         assignments.to_csv(survey_dir / "assignments.csv", index=False)
@@ -821,6 +928,7 @@ def run_experiment(options: dict) -> Path:
         "feather_sigma": feather_sigma,
         "pyramid_levels": pyramid_levels,
         "ablation_sigmas": ablation_scores["Sigma"].tolist(),
+        "pyramid_ablation_levels": list(PYRAMID_ABLATION_LEVELS) if run_survey else [],
         "survey_seed": SURVEY_SEED,
         "survey_feather_sigma": SURVEY_SIGMA,
         "survey_pyramid_levels": SURVEY_LEVELS,

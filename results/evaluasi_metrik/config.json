@@ -1,6 +1,6 @@
 {
-  "image_path": "data/raw/20261216_110319.jpg",
-  "background_path": "data/raw/20261216_110338.jpg",
+  "image_path": "data/raw/fg_objek_putih.jpg",
+  "background_path": "data/raw/bg_keset.jpg",
   "mask_path": null,
   "reference_path": null,
   "alpha_reference_crops": [],

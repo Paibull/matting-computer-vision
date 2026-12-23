@@ -1,6 +1,6 @@
 {
-  "source": "data/raw/20261216_104631.jpg",
-  "trimap": "data/survey_trimaps/20261216_104631.png",
+  "source": "data/raw/fg_plastik_lantai.jpg",
+  "trimap": "data/survey_trimaps/fg_plastik_lantai.png",
   "working_size": [577, 1024],
   "crop_size": [200, 200],
   "coordinate_order": "x, y from the top left of the working image",
