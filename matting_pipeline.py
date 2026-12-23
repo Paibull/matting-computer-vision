@@ -1,3 +1,5 @@
+"""Pipeline CLI untuk eksperimen matting dan compositing."""
+
 import json
 from dataclasses import dataclass
 from datetime import datetime
@@ -15,9 +17,24 @@ from pymatting import estimate_alpha_cf, estimate_foreground_ml
 from skimage.metrics import peak_signal_noise_ratio, structural_similarity
 
 PROJECT_DIR = Path(__file__).resolve().parent
-DEFAULT_IMAGE = PROJECT_DIR / "image" / "20261216_110319.jpg"
+RAW = PROJECT_DIR / "data" / "raw"
 Image = NDArray[np.uint8]
 Rectangle = tuple[int, int, int, int]
+
+SURVEY_SEED = 42
+SURVEY_SIGMA = 0.8
+SURVEY_LEVELS = 3
+
+
+def save_image(path: Path, image: Image) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not cv2.imwrite(str(path), image):
+        raise OSError(f"Gagal menyimpan: {path}")
+
+
+def _record_path(path: Path) -> str:
+    resolved = path.resolve()
+    return (resolved.relative_to(PROJECT_DIR) if resolved.is_relative_to(PROJECT_DIR) else resolved).as_posix()
 
 
 class MaskBuilder:
@@ -55,35 +72,6 @@ class MaskBuilder:
         mask[y:y + height, x:x + width] = selection
         return mask
 
-    def from_grabcut(self, rect: Rectangle) -> Image:
-        x, y, width, height = self._validate_rect(rect)
-        scale = min(1.0, 1024 / max(self.width, self.height))
-        small_width = round(self.width * scale)
-        small_height = round(self.height * scale)
-        small_image = cv2.resize(
-            self.image, (small_width, small_height), interpolation=cv2.INTER_AREA
-        )
-        left = round(x * scale)
-        top = round(y * scale)
-        right = round((x + width) * scale)
-        bottom = round((y + height) * scale)
-        if right <= left or bottom <= top:
-            raise ValueError("Kotak terlalu kecil setelah perubahan ukuran gambar")
-        small_rect = (left, top, right - left, bottom - top)
-        labels = np.zeros((small_height, small_width), dtype=np.uint8)
-        background = np.zeros((1, 65), dtype=np.float64)
-        foreground = np.zeros((1, 65), dtype=np.float64)
-        cv2.grabCut(
-            small_image, labels, small_rect, background, foreground, 5,
-            cv2.GC_INIT_WITH_RECT,
-        )
-        small_mask = np.where(
-            (labels == cv2.GC_FGD) | (labels == cv2.GC_PR_FGD), 255, 0
-        ).astype(np.uint8)
-        return cv2.resize(
-            small_mask, (self.width, self.height), interpolation=cv2.INTER_NEAREST
-        )
-
     def _validate_rect(self, rect: Rectangle) -> Rectangle:
         x, y, width, height = rect
         if (
@@ -113,10 +101,16 @@ class TrimapBuilder:
         return trimap
 
 
-def save_image(path: Path, image: Image) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not cv2.imwrite(str(path), image):
-        raise OSError(f"Gagal menyimpan: {path}")
+def read_trimap(photo: Image, path: Path) -> tuple[Image, Image]:
+    trimap = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if trimap is None or set(np.unique(trimap)) != {0, 128, 255}:
+        raise ValueError("Trimap harus berisi ketiga nilai: 0 (latar), 128 (belum pasti), 255 (objek).")
+    height, width = trimap.shape
+    ph, pw = photo.shape[:2]
+    if abs(width * ph - height * pw) > max(ph, pw):
+        raise ValueError("Rasio lebar dan tinggi trimap harus sama dengan foto objek.")
+    working = cv2.resize(photo, (width, height), interpolation=cv2.INTER_AREA)
+    return working, trimap
 
 
 class ClosedFormMatting:
@@ -126,6 +120,29 @@ class ClosedFormMatting:
         alpha = estimate_alpha_cf(image_rgb, trimap_float)
         foreground = estimate_foreground_ml(image_rgb, alpha)
         return np.clip(foreground, 0.0, 1.0).astype(np.float32), alpha.astype(np.float32)
+
+
+@dataclass(frozen=True)
+class SurveyCutout:
+    foreground: NDArray[np.float32]
+    alpha: NDArray[np.float32]
+    extent: int
+    region: tuple[slice, slice]
+    trimap: Image
+    source_luma: Image | None
+
+
+def estimate_cutout(working, trimap, capture_shadow=False):
+    height, width = trimap.shape
+    x, y, w, h = cv2.boundingRect(trimap)
+    margin = 24
+    region = (
+        slice(max(0, y - margin), min(height, y + h + margin)),
+        slice(max(0, x - margin), min(width, x + w + margin)),
+    )
+    foreground, alpha = ClosedFormMatting().estimate(working[region], trimap[region])
+    luma = cv2.cvtColor(working, cv2.COLOR_BGR2GRAY) if capture_shadow else None
+    return SurveyCutout(foreground, alpha, max(w, h), region, trimap, luma)
 
 
 class Compositor:
@@ -284,6 +301,18 @@ class Ablation:
         return float(np.hypot(gradient_x, gradient_y)[boundary].mean())
 
 
+def polygon(canvas, points):
+    cv2.fillPoly(canvas, [np.array(points, dtype=np.int32)], 255)
+
+
+def line(canvas, points, width):
+    cv2.polylines(canvas, [np.array(points, dtype=np.int32)], False, 255, width)
+
+
+def kernel(radius):
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
+
+
 @dataclass(frozen=True)
 class SurveyCase:
     case_id: str
@@ -296,138 +325,115 @@ class SurveyCase:
     shadow_outline: tuple[tuple[float, float], ...] = ()
 
 
-@dataclass(frozen=True)
-class SurveyCutout:
-    foreground: NDArray[np.float32]
-    alpha: NDArray[np.float32]
-    extent: int
-    region: tuple[slice, slice]
-    trimap: Image
-    source_luma: Image | None
+SURVEY_CASES = (
+    SurveyCase("set_01", "Plastik — meja gelap", "20261216_111912", "20261216_104514", 380, 0.37),
+    SurveyCase("set_02", "Plastik — keset", "20261216_111912", "20261216_110338", 380),
+    SurveyCase("set_03", "Earphone — meja gelap", "20261216_104509", "20261216_104514", 440, 0.37),
+    SurveyCase("set_04", "Kabel USB — kain", "20261214_105522", "20261216_110652", 335, 0.44),
+    SurveyCase("set_05", "Lanyard — kain", "20261216_110431", "20261216_104644", 350, 0.76, (0.45, 0.59)),
+    SurveyCase(
+        "set_06", "Gelas — meja terang", "20261216_010032", "20261216_010033", None, 0.51,
+        shadow_outline=(
+            (0.200, 0.535), (0.266, 0.495), (0.360, 0.460), (0.466, 0.464),
+            (0.524, 0.501), (0.511, 0.545), (0.458, 0.574), (0.397, 0.610),
+            (0.350, 0.647), (0.300, 0.655), (0.236, 0.638), (0.188, 0.607),
+            (0.178, 0.571),
+        ),
+    ),
+)
 
 
-class SurveyRenderer:
-    def __init__(self, project_path: Path, canvas_size: int = 640) -> None:
-        self.project_path = project_path
-        self.canvas_size = canvas_size
-        self.cutouts: dict[tuple[str, bool], SurveyCutout] = {}
+def apply_captured_shadow(
+    background: NDArray[np.float32],
+    source_luma: Image,
+    trimap: Image,
+    outline: tuple[tuple[float, float], ...],
+) -> NDArray[np.float32]:
+    height, width = background.shape[:2]
+    size = (width, height)
+    source = cv2.resize(source_luma, size, interpolation=cv2.INTER_LINEAR)
+    target = cv2.cvtColor(background, cv2.COLOR_RGB2GRAY)
+    available = cv2.resize(trimap, size, interpolation=cv2.INTER_NEAREST) == 0
+    mask = np.zeros((height, width), dtype=np.uint8)
+    polygon = np.rint(np.asarray(outline) * (width - 1, height - 1)).astype(np.int32)
+    cv2.fillPoly(mask, [polygon], 1)
+    ratio = source / (255 * np.maximum(target, 0.05))
+    exposure = np.median(ratio[available & (mask == 0) & (target > 0.12)])
+    loss = np.clip(1 - ratio / exposure - 0.015, 0, 0.45)
+    loss *= available & (mask != 0)
+    loss = cv2.GaussianBlur(loss, (0, 0), sigmaX=1.5)
+    return background * (1 - loss[..., None])
 
-    def _cutout(self, source: str, capture_shadow: bool) -> SurveyCutout:
-        key = (source, capture_shadow)
-        if key not in self.cutouts:
-            source_path = self.project_path / "image" / f"{source}.jpg"
-            trimap_path = self.project_path / "data" / "survey_trimaps" / f"{source}.png"
-            photo = MaskBuilder.from_path(source_path).image
-            trimap = cv2.imread(str(trimap_path), cv2.IMREAD_GRAYSCALE)
-            if trimap is None or set(np.unique(trimap)) != {0, 128, 255}:
-                raise ValueError(f"Trimap survei tidak valid: {trimap_path}")
-            height, width = trimap.shape
-            working = cv2.resize(photo, (width, height), interpolation=cv2.INTER_AREA)
-            x, y, w, h = cv2.boundingRect(trimap)
-            margin = 24
-            region = (
-                slice(max(0, y - margin), min(height, y + h + margin)),
-                slice(max(0, x - margin), min(width, x + w + margin)),
-            )
-            foreground, alpha = ClosedFormMatting().estimate(
-                working[region], trimap[region]
-            )
-            source_luma = cv2.cvtColor(working, cv2.COLOR_BGR2GRAY) if capture_shadow else None
-            self.cutouts[key] = SurveyCutout(foreground, alpha, max(w, h), region, trimap, source_luma)
-        return self.cutouts[key]
 
-    @staticmethod
-    def _apply_captured_shadow(
-        background: NDArray[np.float32],
-        source_luma: Image,
-        trimap: Image,
-        outline: tuple[tuple[float, float], ...],
-    ) -> NDArray[np.float32]:
-        height, width = background.shape[:2]
-        size = (width, height)
-        source = cv2.resize(source_luma, size, interpolation=cv2.INTER_LINEAR)
-        target = cv2.cvtColor(background, cv2.COLOR_RGB2GRAY)
-        available = cv2.resize(trimap, size, interpolation=cv2.INTER_NEAREST) == 0
-        mask = np.zeros((height, width), dtype=np.uint8)
-        polygon = np.rint(np.asarray(outline) * (width - 1, height - 1)).astype(np.int32)
-        cv2.fillPoly(mask, [polygon], 1)
-        ratio = source / (255 * np.maximum(target, 0.05))
-        exposure = np.median(ratio[available & (mask == 0) & (target > 0.12)])
-        loss = np.clip(1 - ratio / exposure - 0.015, 0, 0.45)
-        loss *= available & (mask != 0)
-        loss = cv2.GaussianBlur(loss, (0, 0), sigmaX=1.5)
-        return background * (1 - loss[..., None])
+def render(case, cutout, sigma, levels, canvas_size=640):
+    background_path = RAW / f"{case.background}.jpg"
+    photo = MaskBuilder.from_path(background_path).image
+    height, width = photo.shape[:2]
 
-    def render(self, case: SurveyCase, sigma: float, levels: int):
-        cutout = self._cutout(case.source, bool(case.shadow_outline))
-        background_path = self.project_path / "image" / f"{case.background}.jpg"
-        photo = MaskBuilder.from_path(background_path).image
-        height, width = photo.shape[:2]
-
-        if case.object_extent is None:
-            canvas_shape = (self.canvas_size, round(self.canvas_size * height / width))
-            trimap_height, trimap_width = cutout.trimap.shape
-            scale_x = canvas_shape[0] / trimap_width
-            scale_y = canvas_shape[1] / trimap_height
-            y, x = cutout.region
-            transform = np.array([
-                [scale_x, 0, x.start * scale_x],
-                [0, scale_y, y.start * scale_y],
-            ])
-            alpha_canvas = cv2.warpAffine(cutout.alpha, transform, canvas_shape)
-            foreground_canvas = cv2.warpAffine(
-                cutout.foreground, transform, canvas_shape, borderMode=cv2.BORDER_REPLICATE
-            )
-        else:
-            canvas_shape = (self.canvas_size, self.canvas_size)
-            side = min(height, width)
-            top = int(np.clip(round(case.background_center_y * height - side / 2), 0, height - side))
-            left = (width - side) // 2
-            photo = photo[top:top + side, left:left + side]
-            scale = case.object_extent / cutout.extent
-            size = (round(cutout.alpha.shape[1] * scale), round(cutout.alpha.shape[0] * scale))
-            sampling = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
-            center_x, center_y = case.object_center
-            x = round(center_x * self.canvas_size - size[0] / 2)
-            y = round(center_y * self.canvas_size - size[1] / 2)
-            borders = (y, self.canvas_size - size[1] - y, x, self.canvas_size - size[0] - x)
-            alpha_canvas = cv2.copyMakeBorder(
-                cv2.resize(cutout.alpha, size, interpolation=sampling),
-                *borders, cv2.BORDER_CONSTANT, value=0,
-            )
-            foreground_canvas = cv2.copyMakeBorder(
-                cv2.resize(cutout.foreground, size, interpolation=sampling),
-                *borders, cv2.BORDER_REPLICATE,
-            )
-        background = cv2.resize(photo, canvas_shape, interpolation=cv2.INTER_AREA)
-        background = cv2.cvtColor(background, cv2.COLOR_BGR2RGB).astype(np.float32) / 255
-        if case.object_extent is None:
-            frame_height, frame_width = alpha_canvas.shape
-            top = int(np.clip(
-                round(case.background_center_y * frame_height - frame_width / 2),
-                0, frame_height - frame_width,
-            ))
-            bottom = top + frame_width
-            tabletop = slice(top, bottom)
-            harmonized, lab_rows = LabHarmonizer.apply(
-                foreground_canvas[tabletop], background[tabletop], alpha_canvas[tabletop]
-            )
-            harmonized = cv2.copyMakeBorder(
-                harmonized, top, frame_height - bottom, 0, 0, cv2.BORDER_REPLICATE
-            )
-        else:
-            harmonized, lab_rows = LabHarmonizer.apply(foreground_canvas, background, alpha_canvas)
-        if cutout.source_luma is not None:
-            background = self._apply_captured_shadow(
-                background, cutout.source_luma, cutout.trimap, case.shadow_outline
-            )
-        candidates = {
-            "Alpha blending": Compositor.alpha_blend(foreground_canvas, background, alpha_canvas, sigma),
-            "Laplacian pyramid": Compositor.laplacian_blend(foreground_canvas, background, alpha_canvas, levels),
-            "Alpha + Lab": Compositor.alpha_blend(harmonized, background, alpha_canvas, sigma),
-            "Laplacian + Lab": Compositor.laplacian_blend(harmonized, background, alpha_canvas, levels),
-        }
-        return candidates, lab_rows, alpha_canvas
+    if case.object_extent is None:
+        canvas_shape = (canvas_size, round(canvas_size * height / width))
+        trimap_height, trimap_width = cutout.trimap.shape
+        scale_x = canvas_shape[0] / trimap_width
+        scale_y = canvas_shape[1] / trimap_height
+        y, x = cutout.region
+        transform = np.array([
+            [scale_x, 0, x.start * scale_x],
+            [0, scale_y, y.start * scale_y],
+        ])
+        alpha_canvas = cv2.warpAffine(cutout.alpha, transform, canvas_shape)
+        foreground_canvas = cv2.warpAffine(
+            cutout.foreground, transform, canvas_shape, borderMode=cv2.BORDER_REPLICATE
+        )
+    else:
+        canvas_shape = (canvas_size, canvas_size)
+        side = min(height, width)
+        top = int(np.clip(round(case.background_center_y * height - side / 2), 0, height - side))
+        left = (width - side) // 2
+        photo = photo[top:top + side, left:left + side]
+        scale = case.object_extent / cutout.extent
+        size = (round(cutout.alpha.shape[1] * scale), round(cutout.alpha.shape[0] * scale))
+        sampling = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+        center_x, center_y = case.object_center
+        x = round(center_x * canvas_size - size[0] / 2)
+        y = round(center_y * canvas_size - size[1] / 2)
+        borders = (y, canvas_size - size[1] - y, x, canvas_size - size[0] - x)
+        alpha_canvas = cv2.copyMakeBorder(
+            cv2.resize(cutout.alpha, size, interpolation=sampling),
+            *borders, cv2.BORDER_CONSTANT, value=0,
+        )
+        foreground_canvas = cv2.copyMakeBorder(
+            cv2.resize(cutout.foreground, size, interpolation=sampling),
+            *borders, cv2.BORDER_REPLICATE,
+        )
+    background = cv2.resize(photo, canvas_shape, interpolation=cv2.INTER_AREA)
+    background = cv2.cvtColor(background, cv2.COLOR_BGR2RGB).astype(np.float32) / 255
+    if case.object_extent is None:
+        frame_height, frame_width = alpha_canvas.shape
+        top = int(np.clip(
+            round(case.background_center_y * frame_height - frame_width / 2),
+            0, frame_height - frame_width,
+        ))
+        bottom = top + frame_width
+        tabletop = slice(top, bottom)
+        harmonized, lab_rows = LabHarmonizer.apply(
+            foreground_canvas[tabletop], background[tabletop], alpha_canvas[tabletop]
+        )
+        harmonized = cv2.copyMakeBorder(
+            harmonized, top, frame_height - bottom, 0, 0, cv2.BORDER_REPLICATE
+        )
+    else:
+        harmonized, lab_rows = LabHarmonizer.apply(foreground_canvas, background, alpha_canvas)
+    if cutout.source_luma is not None:
+        background = apply_captured_shadow(
+            background, cutout.source_luma, cutout.trimap, case.shadow_outline
+        )
+    candidates = {
+        "Alpha blending": Compositor.alpha_blend(foreground_canvas, background, alpha_canvas, sigma),
+        "Laplacian pyramid": Compositor.laplacian_blend(foreground_canvas, background, alpha_canvas, levels),
+        "Alpha + Lab": Compositor.alpha_blend(harmonized, background, alpha_canvas, sigma),
+        "Laplacian + Lab": Compositor.laplacian_blend(harmonized, background, alpha_canvas, levels),
+    }
+    return candidates, lab_rows, alpha_canvas
 
 
 def summarize_responses(path: Path, assignments: pd.DataFrame) -> pd.DataFrame:
@@ -449,84 +455,70 @@ def summarize_responses(path: Path, assignments: pd.DataFrame) -> pd.DataFrame:
     return summary
 
 
-SURVEY_CASES = (
-    SurveyCase("set_01", "Plastik — meja gelap", "20261216_111912", "20261216_104514", 380, 0.37),
-    SurveyCase("set_02", "Plastik — keset", "20261216_111912", "20261216_110338", 380),
-    SurveyCase("set_03", "Earphone — meja gelap", "20261216_104509", "20261216_104514", 440, 0.37),
-    SurveyCase("set_04", "Kabel USB — kain", "20261214_105522", "20261216_110652", 335, 0.44),
-    SurveyCase("set_05", "Lanyard — kain", "20261216_110431", "20261216_104644", 350, 0.76, (0.45, 0.59)),
-    SurveyCase(
-        "set_06", "Gelas — meja terang", "20261216_010032", "20261216_010033", None, 0.51,
-        shadow_outline=(
-            (0.200, 0.535), (0.266, 0.495), (0.360, 0.460), (0.466, 0.464),
-            (0.524, 0.501), (0.511, 0.545), (0.458, 0.574), (0.397, 0.610),
-            (0.350, 0.647), (0.300, 0.655), (0.236, 0.638), (0.188, 0.607),
-            (0.178, 0.571),
-        ),
-    ),
-)
-SURVEY_SEED = 42
-SURVEY_SIGMA = 0.8
-SURVEY_LEVELS = 3
-
-
-def _record_path(path: Path) -> str:
-    resolved = path.resolve()
-    return (resolved.relative_to(PROJECT_DIR) if resolved.is_relative_to(PROJECT_DIR) else resolved).as_posix()
-
-
-def run_experiment(
-    *,
-    image: Path = DEFAULT_IMAGE,
-    background: Path = PROJECT_DIR / "image" / "20261216_110338.jpg",
-    mask: Path | None = None,
-    reference: Path | None = None,
-    responses: Path | None = None,
-    output_dir: Path | None = None,
-    working_max_side: int = 384,
-    radius: int = 3,
-    feather_sigma: float = 1.0,
-    pyramid_levels: int = 5,
-    alpha_reference_crops: tuple[dict, ...] = (),
-) -> Path:
-    image_path, background_path, mask_path, reference_path = image, background, mask, reference
-    respondents_path = responses
-    if mask_path is None and respondents_path is None:
-        respondents_path = PROJECT_DIR / "data" / "survey_responses.csv"
-    if output_dir is None:
-        run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        output_dir = PROJECT_DIR / "results" / run_id
-
-    rectangle = (780, 1600, 800, 800)
+def run_experiment(options: dict) -> Path:
+    image_path = options.get("image", RAW / "20261216_110319.jpg")
+    background_path = options.get("background", RAW / "20261216_110338.jpg")
+    mask_path = options.get("mask")
+    reference_path = options.get("reference")  # Opsional: foto acuan sejajar dengan latar sasaran.
+    trimap_path = options.get("trimap")
+    working_max_side = options.get("working_max_side", 384)
+    radius = options.get("radius", 3)
+    feather_sigma = options.get("feather_sigma", 1.0)
+    pyramid_levels = options.get("pyramid_levels", 5)
+    rectangle = (780, 1600, 800, 800)  # x, y, lebar, tinggi pada foto asli
     threshold = 185
     polarity = "bright"
+
+    if mask_path is not None and trimap_path is not None:
+        raise ValueError("Pilih satu masukan: mask atau trimap.")
+    run_survey = mask_path is None and trimap_path is None
+    respondents_path = PROJECT_DIR / "data/survey_responses.csv" if run_survey else None
+    run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    output_dir = options.get("output_dir", PROJECT_DIR / "results" / "runs" / run_id)
+
+    # Mask dan trimap
     mask_builder = MaskBuilder.from_path(image_path)
-
-    mask = (
-        mask_builder.from_threshold(rectangle, threshold, polarity)
-        if mask_path is None else mask_builder.from_mask(mask_path)
-    )
-
-    height, width = mask_builder.image.shape[:2]
-    scale = min(1.0, working_max_side / max(height, width))
-    working_size = (max(1, round(width * scale)), max(1, round(height * scale)))
-    working_image = cv2.resize(mask_builder.image, working_size, interpolation=cv2.INTER_AREA)
-    working_mask = cv2.resize(mask, working_size, interpolation=cv2.INTER_NEAREST)
-    trimap = TrimapBuilder(radius).build(working_mask)
-    if set(np.unique(trimap)) != {0, 128, 255}:
-        raise ValueError(
-            "Trimap tidak memiliki ketiga wilayah. Periksa mask, radius, atau ukuran pemrosesan."
+    if trimap_path is None:
+        mask = (
+            mask_builder.from_threshold(rectangle, threshold, polarity)
+            if mask_path is None else mask_builder.from_mask(mask_path)
         )
+        height, width = mask_builder.image.shape[:2]
+        scale = min(1.0, working_max_side / max(height, width))
+        working_size = (max(1, round(width * scale)), max(1, round(height * scale)))
+        working_image = cv2.resize(mask_builder.image, working_size, interpolation=cv2.INTER_AREA)
+        working_mask = cv2.resize(mask, working_size, interpolation=cv2.INTER_NEAREST)
+        save_image(output_dir / "mask.png", working_mask)
 
-    save_image(output_dir / "mask.png", working_mask)
+    if trimap_path is None:
+        trimap = TrimapBuilder(radius).build(working_mask)
+        if set(np.unique(trimap)) != {0, 128, 255}:
+            raise ValueError(
+                "Trimap tidak memiliki ketiga wilayah. Periksa mask, radius, atau ukuran pemrosesan."
+            )
+    else:
+        working_image, trimap = read_trimap(mask_builder.image, trimap_path)
+        working_size = trimap.shape[::-1]
     save_image(output_dir / "trimap.png", trimap)
 
-    foreground, alpha = ClosedFormMatting().estimate(working_image, trimap)
+    # Alpha matte dan warna objek
+    if trimap_path is None:
+        foreground, alpha = ClosedFormMatting().estimate(working_image, trimap)
+    else:
+        cutout = estimate_cutout(working_image, trimap)
+        foreground = np.zeros(working_image.shape, dtype=np.float32)
+        alpha = np.zeros(trimap.shape, dtype=np.float32)
+        foreground[cutout.region] = cutout.foreground
+        alpha[cutout.region] = cutout.alpha
+        working_mask = (alpha >= 0.5).astype(np.uint8) * 255
+        save_image(output_dir / "mask.png", working_mask)
+
     alpha_u8 = np.rint(alpha * 255).astype(np.uint8)
     save_image(output_dir / "alpha.png", alpha_u8)
     foreground_u8 = np.rint(foreground * 255).astype(np.uint8)
     save_image(output_dir / "foreground.png", np.dstack((foreground_u8[..., ::-1], alpha_u8)))
 
+    # Komposit dan harmonisasi Lab
     background_original = cv2.imread(str(background_path))
     if background_original is None:
         raise FileNotFoundError(f"Latar tidak dapat dibaca: {background_path}")
@@ -547,7 +539,14 @@ def run_experiment(
         "Alpha + Lab": alpha_harmonized,
         "Laplacian + Lab": laplacian_harmonized,
     }
+    lab_scores = pd.DataFrame(lab_rows)
+    for name, image in results.items():
+        filename = name.lower().replace(" + ", "_").replace(" ", "_") + ".png"
+        image_bgr = cv2.cvtColor(np.round(image * 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+        save_image(output_dir / filename, image_bgr)
+    lab_scores.to_csv(output_dir / "lab_scores.csv", index=False)
 
+    # Grid hasil dan detail tepi
     reference = None
     if reference_path is not None:
         reference_original = cv2.imread(str(reference_path))
@@ -584,10 +583,8 @@ def run_experiment(
     fig.savefig(output_dir / "edge_zoom.png", dpi=110)
     plt.close(fig)
 
-    lab_scores = pd.DataFrame(lab_rows)
-
-    evaluation_crops = alpha_reference_crops
-    if mask_path is None and not evaluation_crops:
+    # Evaluasi alpha matte dan komposit
+    if run_survey:
         annotation_dir = PROJECT_DIR / "data" / "alpha_crops"
         annotations = json.loads((annotation_dir / "annotations.json").read_text(encoding="utf-8"))
         alpha_source_path = PROJECT_DIR / annotations["source"]
@@ -605,24 +602,18 @@ def run_experiment(
             {"path": annotation_dir / crop["alpha"], "x": crop["x"], "y": crop["y"]}
             for crop in annotations["crops"]
         ]
-    else:
-        alpha_source_path = image_path
-        alpha_trimap_path = output_dir / "trimap.png"
-        evaluation_alpha, evaluation_trimap = alpha, trimap
+        alpha_scores = score_alpha_crops(evaluation_alpha, evaluation_trimap, evaluation_crops)
+        if not alpha_scores.empty:
+            alpha_scores.to_csv(output_dir / "alpha_scores.csv", index=False)
 
-    alpha_scores = score_alpha_crops(evaluation_alpha, evaluation_trimap, evaluation_crops)
-    if not alpha_scores.empty:
-        alpha_scores.to_csv(output_dir / "alpha_scores.csv", index=False)
-
-    composite_scores = pd.DataFrame()
-    metrics = None
     if reference is not None:
         metrics = ImageMetrics()
         composite_scores = pd.DataFrame([
-            {"Metode": name, **metrics.compare(reference, image)}
-            for name, image in results.items()
+            {"Metode": name, **metrics.compare(reference, image)} for name, image in results.items()
         ])
+        composite_scores.to_csv(output_dir / "composite_scores.csv", index=False)
 
+    # Ablation feathering
     ablation_rows = []
     for sigma in (0.0, 1.0, 2.0, 4.0):
         candidate = Compositor.alpha_blend(foreground, background, alpha, sigma)
@@ -640,25 +631,90 @@ def run_experiment(
     fig.tight_layout()
     fig.savefig(output_dir / "ablation.png", dpi=110)
     plt.close(fig)
+    ablation_scores.to_csv(output_dir / "ablation_scores.csv", index=False)
 
-    respondent_scores = pd.DataFrame()
+    # Anotasi earphone
+    if run_survey:
+        outline = np.zeros((1568, 883), dtype=np.uint8)
+        polygon(outline, [(247,813), (279,790), (320,779), (361,782), (386,791), (393,778), (409,767),
+                (423,768), (435,779), (440,793), (490,781), (499,764), (512,759), (528,771), (537,788),
+                (557,787), (573,797), (581,819), (577,844), (561,857), (541,856), (524,850), (514,855),
+                (488,846), (445,856), (418,865), (398,875), (377,871), (355,858), (334,846), (318,839),
+                (290,848), (270,862), (254,857)])
+        for points, width in [
+            ([(451,981), (432,988), (410,998), (385,1009), (359,1022), (338,1031), (317,1041), (294,1052),
+                (271,1066), (253,1087), (246,1108)], 18),
+            ([(525,784), (548,755), (566,720), (577,679), (576,639), (562,606), (539,585), (506,568), (466,561),
+                (422,562), (377,566), (339,578), (309,601), (298,626), (292,658), (293,693), (300,726),
+                (312,764), (320,807), (323,854), (334,902), (343,949), (341,996), (328,1039), (307,1070),
+                (280,1095), (251,1113), (221,1108), (214,1080), (221,1056), (230,1033)], 13),
+            ([(371,805), (343,793), (309,789), (282,795), (254,819), (230,855), (212,905), (202,950), (198,990),
+                (201,1031), (210,1064), (219,1086)], 12),
+            ([(365,853), (330,855), (299,864), (270,883), (246,912), (226,952), (219,997), (227,1038),
+                (249,1074), (279,1106), (324,1129), (373,1139), (420,1136), (468,1125), (514,1104), (548,1075),
+                (562,1035), (565,988), (553,946), (531,915), (503,884), (468,862), (432,850)], 12),
+            ([(363,867), (324,873), (280,894), (252,920), (237,953), (232,990), (241,1024), (262,1059),
+                (296,1089), (334,1109), (381,1113), (428,1109), (472,1094), (513,1071), (540,1037), (550,1002),
+                (545,968), (527,936), (504,912), (473,888), (440,874), (403,867), (363,867)], 11),
+            ([(485,868), (505,901), (520,940), (525,980), (520,1019), (509,1054), (487,1093), (460,1123),
+                (427,1149), (389,1162), (349,1164), (312,1153), (285,1137), (265,1119)], 14),
+            ([(458,836), (467,881), (472,923), (474,965), (472,1007), (455,1050), (433,1085), (405,1114),
+                (371,1127), (339,1129)], 12),
+            ([(426,878), (436,915), (450,946), (467,976), (489,1003), (516,1029), (539,1059), (546,1089),
+                (535,1111), (509,1130), (474,1149), (436,1155), (390,1155), (351,1145)], 12),
+            ([(333,907), (375,897), (415,901), (457,918), (483,941), (503,966), (506,997), (489,1022),
+                (456,1048), (420,1072), (387,1095), (348,1111), (312,1116), (280,1112)], 11),
+        ]:
+            line(outline, points, width)
+        polygon(outline, [(439,954), (460,948), (476,978), (467,989), (448,988), (432,971)])
+        polygon(outline, [(541,1016), (560,1001), (573,1013), (571,1052), (563,1084), (545,1088), (536,1074)])
 
-    if mask_path is None:
+    if run_survey:
+        ear_dir = output_dir / "earphone"
+        ear_photo = MaskBuilder.from_path(RAW / "20261216_104509.jpg").image
+        ear_mask = cv2.resize(outline, ear_photo.shape[1::-1], interpolation=cv2.INTER_NEAREST)
+        ear_trimap = np.zeros_like(outline)
+        ear_trimap[cv2.dilate(outline, kernel(7)) > 0] = 128
+        ear_trimap[cv2.erode(outline, kernel(3)) > 0] = 255
+        ear_trimap = cv2.resize(ear_trimap, (577, 1024), interpolation=cv2.INTER_NEAREST)
+        save_image(ear_dir / "mask.png", ear_mask)
+        save_image(ear_dir / "trimap.png", ear_trimap)
+        ear_working, ear_guide = read_trimap(ear_photo, ear_dir / "trimap.png")
+        ear = estimate_cutout(ear_working, ear_guide)
+        ear_rgba = np.zeros((*ear_trimap.shape, 4), dtype=np.uint8)
+        ear_rgba[ear.region] = np.rint(np.dstack([ear.foreground, ear.alpha]) * 255).astype(np.uint8)
+        save_image(ear_dir / "alpha.png", ear_rgba[..., 3])
+        save_image(ear_dir / "foreground.png", cv2.cvtColor(ear_rgba, cv2.COLOR_RGBA2BGRA))
+        x, y, w, h = cv2.boundingRect(ear_rgba[..., 3])
+        ear_crop = ear_rgba[y:y+h, x:x+w]
+        save_image(ear_dir / "earphone.png", cv2.cvtColor(ear_crop, cv2.COLOR_RGBA2BGRA))
+
+    # Komposit untuk enam set survei
+    if run_survey:
         survey_dir = output_dir / "survey"
         form_dir = survey_dir / "images"
-        renderer = SurveyRenderer(PROJECT_DIR)
+        cutouts = {"20261216_104509": ear}
+        if reference is None:
+            metrics = ImageMetrics()
         generator = np.random.default_rng(SURVEY_SEED)
         assignment_rows = []
         survey_lab_rows = []
         glass_rows = []
 
         for case in SURVEY_CASES:
-            candidates, case_lab_rows, case_alpha = renderer.render(case, SURVEY_SIGMA, SURVEY_LEVELS)
+            if case.source not in cutouts:
+                photo = MaskBuilder.from_path(RAW / f"{case.source}.jpg").image
+                path = PROJECT_DIR / "data/survey_trimaps" / f"{case.source}.png"
+                working, guide = read_trimap(photo, path)
+                cutouts[case.source] = estimate_cutout(working, guide, bool(case.shadow_outline))
+            candidates, case_lab_rows, case_alpha = render(
+                case, cutouts[case.source], SURVEY_SIGMA, SURVEY_LEVELS
+            )
             survey_lab_rows.extend({"Set": case.case_id, "Objek — latar": case.title, **row} for row in case_lab_rows)
             height, width = case_alpha.shape
             glass_reference = None
             if case.case_id == "set_06":
-                glass_path = PROJECT_DIR / "image" / f"{case.source}.jpg"
+                glass_path = RAW / f"{case.source}.jpg"
                 glass_photo = MaskBuilder.from_path(glass_path).image
                 glass_resized = cv2.resize(glass_photo, (width, height), interpolation=cv2.INTER_AREA)
                 glass_reference = cv2.cvtColor(glass_resized, cv2.COLOR_BGR2RGB).astype(np.float32) / 255
@@ -666,8 +722,6 @@ def run_experiment(
                     "Seluruh citra": (slice(0, height), slice(0, width)),
                     "Area gelas": object_region(case_alpha),
                 }
-                if metrics is None:
-                    metrics = ImageMetrics()
             figure, axes = plt.subplots(2, 2, figsize=(8, 8 * height / width), layout="constrained")
             for axis, letter, method in zip(axes.flat, "ABCD", generator.permutation(list(candidates))):
                 image = np.rint(candidates[method] * 255).astype(np.uint8)
@@ -707,41 +761,66 @@ def run_experiment(
         glass_scores.to_csv(survey_dir / "glass_reconstruction_scores.csv", index=False)
         make_archive(str(survey_dir / "survey_images"), "zip", form_dir)
 
-        if respondents_path is not None:
-            respondent_scores = summarize_responses(respondents_path, assignments)
+    # Statistik warna dan hasil survei
+    if run_survey:
+        gaps = survey_lab_scores.pivot(index=["Set", "Kanal"], columns="Kondisi", values=["Selisih mean", "Selisih std"])
+        smaller = gaps.xs("Sesudah", level=1, axis=1) < gaps.xs("Sebelum", level=1, axis=1)
+        gaps.to_csv(survey_dir / "lab_before_after.csv")
 
-    for name, image in results.items():
-        filename = name.lower().replace(" + ", "_").replace(" ", "_") + ".png"
-        image_bgr = cv2.cvtColor(np.round(image * 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
-        save_image(output_dir / filename, image_bgr)
-    lab_scores.to_csv(output_dir / "lab_scores.csv", index=False)
-    ablation_scores.to_csv(output_dir / "ablation_scores.csv", index=False)
-    if not composite_scores.empty:
-        composite_scores.to_csv(output_dir / "composite_scores.csv", index=False)
-    if not respondent_scores.empty:
+    if run_survey:
+        respondent_scores = summarize_responses(respondents_path, assignments)
         respondent_scores.to_csv(output_dir / "respondent_scores.csv", index=False)
+        votes = respondent_scores.pivot(index="case_id", columns="method", values="Suara")
+        votes.loc["Total"] = votes.sum()
+        votes.to_csv(survey_dir / "votes.csv")
 
+    # Kasus gagal
+    def compare_detail(case_id, methods, box, filename):
+        x0, y0, x1, y1 = box
+        choices = assignments[assignments.case_id == case_id].set_index("method")["choice"]
+        fig, axes = plt.subplots(2, 2, figsize=(7, 6), layout="constrained")
+        for col, method in enumerate(methods):
+            rgb = plt.imread(form_dir / case_id / f"{choices[method]}.png")
+            axes[0, col].imshow(rgb)
+            axes[0, col].add_patch(plt.Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False, color="#ffcb40", lw=1.7))
+            axes[0, col].set_title(method)
+            axes[1, col].imshow(rgb[y0:y1, x0:x1])
+        for ax in axes.flat:
+            ax.axis("off")
+        fig.savefig(output_dir / "failure_cases" / filename, dpi=130)
+        plt.close(fig)
+
+
+    if run_survey:
+        (output_dir / "failure_cases").mkdir(exist_ok=True)
+        with_lab = ("Alpha blending", "Alpha + Lab")
+        compare_detail("set_03", with_lab, (188, 265, 448, 525), "01_earphone_kontras.png")
+        compare_detail("set_02", with_lab, (160, 125, 500, 465), "02_plastik_semburat.png")
+        compare_detail("set_04", ("Alpha blending", "Laplacian pyramid"), (245, 128, 509, 392), "03_usb_halo.png")
+
+    # Konfigurasi eksperimen
     config = {
         "image_path": _record_path(image_path),
         "background_path": _record_path(background_path),
         "mask_path": _record_path(mask_path) if mask_path is not None else None,
+        "trimap_path": _record_path(trimap_path) if trimap_path is not None else None,
         "reference_path": _record_path(reference_path) if reference_path is not None else None,
-        "alpha_source_path": _record_path(alpha_source_path) if evaluation_crops else None,
-        "alpha_trimap_path": _record_path(alpha_trimap_path) if evaluation_crops else None,
+        "alpha_source_path": _record_path(alpha_source_path) if run_survey else None,
+        "alpha_trimap_path": _record_path(alpha_trimap_path) if run_survey else None,
         "alpha_reference_crops": [
             {"path": _record_path(crop["path"]), "x": crop["x"], "y": crop["y"]}
             for crop in evaluation_crops
-        ],
+        ] if run_survey else [],
         "respondents_path": _record_path(respondents_path) if respondents_path is not None else None,
-        "rectangle": rectangle if mask_path is None else None,
-        "threshold": threshold if mask_path is None else None,
-        "polarity": polarity if mask_path is None else None,
-        "working_max_side": working_max_side,
+        "rectangle": rectangle if run_survey else None,
+        "threshold": threshold if run_survey else None,
+        "polarity": polarity if run_survey else None,
+        "working_max_side": working_max_side if trimap_path is None else None,
         "working_size": working_size,
-        "trimap_radius": radius,
+        "trimap_radius": radius if trimap_path is None else None,
         "feather_sigma": feather_sigma,
         "pyramid_levels": pyramid_levels,
-        "ablation_sigmas": [0.0, 1.0, 2.0, 4.0],
+        "ablation_sigmas": ablation_scores["Sigma"].tolist(),
         "survey_seed": SURVEY_SEED,
         "survey_feather_sigma": SURVEY_SIGMA,
         "survey_pyramid_levels": SURVEY_LEVELS,

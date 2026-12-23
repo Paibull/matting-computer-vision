@@ -1,6 +1,6 @@
 {
-  "image_path": "image/20261216_110319.jpg",
-  "background_path": "image/20261216_110338.jpg",
+  "image_path": "data/raw/20261216_110319.jpg",
+  "background_path": "data/raw/20261216_110338.jpg",
   "mask_path": null,
   "reference_path": null,
   "alpha_reference_crops": [],

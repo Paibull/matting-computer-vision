@@ -1,5 +1,5 @@
 {
-  "source": "image/20261216_104631.jpg",
+  "source": "data/raw/20261216_104631.jpg",
   "trimap": "data/survey_trimaps/20261216_104631.png",
   "working_size": [577, 1024],
   "crop_size": [200, 200],
